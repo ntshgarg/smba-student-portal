@@ -14,7 +14,13 @@ import {
 import { InlineNotice } from "@/components/inline-notice"
 import { useUnsavedWorkGuard } from "@/components/unsaved-work-guard"
 import { describeSaveFailure } from "@/lib/client/network-failure"
+import { useWorkflowMachine } from "@/lib/client/use-workflow-machine"
 import { formatInr, parseRupeesToPaise } from "@/lib/format"
+import {
+  createCorrectionsPanelMachine,
+  type CorrectionMode,
+  type CorrectionTargetState,
+} from "@/lib/state-machines/workflows"
 
 import {
   formatDueDate,
@@ -25,16 +31,11 @@ import styles from "../fees.module.css"
 import type { PlayerFinancialLedgerView } from "../types"
 import type { SaveFeedback } from "./save-feedback"
 
-type CorrectionMode =
-  | "reverse_payment"
-  | "reverse_adjustment"
-  | "manual_credit"
-  | "manual_debit"
-  | "void_charge"
-
 type CorrectionFeedback = SaveFeedback & {
   field?: "amount" | "reason"
 }
+
+const correctionsPanelMachine = createCorrectionsPanelMachine<CorrectionFeedback>()
 
 export function CorrectionsPanel({
   ledger,
@@ -58,13 +59,29 @@ export function CorrectionsPanel({
     ))
     .map((adjustment) => ({ adjustment, charge })))
   const voidableCharges = activeCharges.filter((charge) => charge.canVoid)
-  const [mode, setMode] = useState<CorrectionMode>("manual_credit")
-  const [pickedChargeId, setChargeId] = useState(activeCharges[0]?.id ?? "")
-  const [pickedPaymentId, setPaymentId] = useState(receipts[0]?.id ?? "")
-  const [pickedAdjustmentId, setAdjustmentId] = useState(adjustments[0]?.adjustment.id ?? "")
+  const [workflow, send] = useWorkflowMachine(correctionsPanelMachine, () => ({
+    kind: "editing" as const,
+    target: { kind: "manual_credit" as const, chargeId: activeCharges[0]?.id ?? "", amount: "" },
+    reason: "",
+    dirty: false,
+    feedback: null,
+  }))
+  const mode = workflow.target.kind
+  const pending = workflow.kind === "submitting"
+  const { dirty, feedback, reason } = workflow
+  const amount = workflow.target.kind === "manual_credit" || workflow.target.kind === "manual_debit"
+    ? workflow.target.amount
+    : ""
   // A corrected record leaves these lists. The box then shows the first one
   // left, so that is the one the correction must act on, not the one just fixed.
   const chargeChoices = mode === "void_charge" ? voidableCharges : activeCharges
+  const pickedChargeId = workflow.target.kind === "manual_credit"
+    || workflow.target.kind === "manual_debit"
+    || workflow.target.kind === "void_charge"
+    ? workflow.target.chargeId
+    : ""
+  const pickedPaymentId = workflow.target.kind === "reverse_payment" ? workflow.target.paymentId : ""
+  const pickedAdjustmentId = workflow.target.kind === "reverse_adjustment" ? workflow.target.adjustmentId : ""
   const chargeId = chargeChoices.some((charge) => charge.id === pickedChargeId)
     ? pickedChargeId
     : chargeChoices[0]?.id ?? ""
@@ -82,20 +99,21 @@ export function CorrectionsPanel({
     setSeenStart(startCharge)
     if (startCharge) {
       const voidable = voidableCharges.some((charge) => charge.id === startCharge.chargeId)
-      if (!(mode === "manual_credit" || mode === "manual_debit" || (mode === "void_charge" && voidable))) {
-        setMode("manual_credit")
-      }
-      setChargeId(startCharge.chargeId)
+      const nextTarget: CorrectionTargetState = workflow.target.kind === "manual_debit"
+        ? { kind: "manual_debit", chargeId: startCharge.chargeId, amount: workflow.target.amount }
+        : workflow.target.kind === "void_charge" && voidable
+          ? { kind: "void_charge", chargeId: startCharge.chargeId }
+          : {
+            kind: "manual_credit",
+            chargeId: startCharge.chargeId,
+            amount: workflow.target.kind === "manual_credit" ? workflow.target.amount : "",
+          }
+      send({ type: "SELECT_MODE", target: nextTarget })
     }
   }
   useEffect(() => {
     if (startCharge) window.requestAnimationFrame(() => chargeRef.current?.focus())
   }, [startCharge])
-  const [amount, setAmount] = useState("")
-  const [reason, setReason] = useState("")
-  const [dirty, setDirty] = useState(false)
-  const [pending, setPending] = useState(false)
-  const [feedback, setFeedback] = useState<CorrectionFeedback | null>(null)
   const reasonRef = useRef<HTMLTextAreaElement>(null)
   const amountRef = useRef<HTMLInputElement>(null)
   const requestKey = useIdempotencyKey()
@@ -111,17 +129,30 @@ export function CorrectionsPanel({
     scope: `financial-correction-${ledger.playerId}`,
   })
 
-  function markDirty() {
-    setDirty(true)
-    setFeedback(null)
+  function resetKeyIfAllowed() {
     if (!keepKey.current) requestKey.reset()
+  }
+
+  function defaultTargetForMode(nextMode: CorrectionMode): CorrectionTargetState {
+    switch (nextMode) {
+      case "reverse_payment":
+        return { kind: "reverse_payment", paymentId: receipts[0]?.id ?? "" }
+      case "reverse_adjustment":
+        return { kind: "reverse_adjustment", adjustmentId: adjustments[0]?.adjustment.id ?? "" }
+      case "void_charge":
+        return { kind: "void_charge", chargeId: voidableCharges[0]?.id ?? "" }
+      case "manual_credit":
+        return { kind: "manual_credit", chargeId, amount }
+      case "manual_debit":
+        return { kind: "manual_debit", chargeId, amount }
+    }
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (pending) return
     if (!reason.trim()) {
-      setFeedback({ field: "reason", message: "Add a reason for this correction", tone: "error" })
+      send({ type: "SET_FEEDBACK", feedback: { field: "reason", message: "Add a reason for this correction", tone: "error" } })
       reasonRef.current?.focus()
       return
     }
@@ -131,7 +162,7 @@ export function CorrectionsPanel({
     const isManualAdjustment = mode === "manual_credit" || mode === "manual_debit"
     const adjustmentAmountPaise = isManualAdjustment ? parseRupeesToPaise(amount) : 0
     if (adjustmentAmountPaise === null) {
-      setFeedback({ field: "amount", message: "Enter a valid adjustment amount", tone: "error" })
+      send({ type: "SET_FEEDBACK", feedback: { field: "amount", message: "Enter a valid adjustment amount", tone: "error" } })
       amountRef.current?.focus()
       return
     }
@@ -147,7 +178,7 @@ export function CorrectionsPanel({
     )
     if (!confirmed) return
 
-    setPending(true)
+    send({ type: "START_SUBMIT" })
     try {
       let result: FinanceActionResult
       if (mode === "reverse_payment") {
@@ -165,7 +196,7 @@ export function CorrectionsPanel({
       } else if (mode === "void_charge") {
         const charge = voidableCharges.find((item) => item.id === chargeId)
         if (!charge) {
-          setFeedback({ message: "This charge cannot be voided", tone: "error" })
+          send({ type: "SUBMIT_FAILED", feedback: { message: "This charge cannot be voided", tone: "error" } })
           return
         }
         result = await voidChargeAction({
@@ -179,7 +210,7 @@ export function CorrectionsPanel({
           amountPaise: adjustmentAmountPaise,
           chargeId,
           idempotencyKey: requestKey.current(),
-          kind: mode as "manual_credit" | "manual_debit",
+          kind: mode,
           reason: reason.trim(),
         })
       }
@@ -187,23 +218,27 @@ export function CorrectionsPanel({
       keepKey.current = false
       if (!result.ok && result.code === "IDEMPOTENCY_CONFLICT") {
         requestKey.reset()
-        setFeedback({
-          message: "Your earlier correction was saved before the connection dropped. Check the record before adding another.",
-          tone: "error",
+        send({
+          type: "SUBMIT_FAILED",
+          feedback: {
+            message: "Your earlier correction was saved before the connection dropped. Check the record before adding another.",
+            tone: "error",
+          },
         })
         router.refresh()
         return
       }
-      setFeedback(resultFeedback(result))
+      const nextFeedback = resultFeedback(result)
       if (result.ok) {
         requestKey.reset()
-        setDirty(false)
-        setAmount("")
-        setReason("")
+        send({ type: "SUBMIT_SUCCEEDED", feedback: nextFeedback })
         router.refresh()
-      } else if (result.code === "BALANCE_CHANGED") {
-        // Load the fee as it is now, so the next try is checked against it.
-        router.refresh()
+      } else {
+        send({ type: "SUBMIT_FAILED", feedback: nextFeedback })
+        if (result.code === "BALANCE_CHANGED") {
+          // Load the fee as it is now, so the next try is checked against it.
+          router.refresh()
+        }
       }
     } catch (error) {
       const failure = describeSaveFailure({
@@ -212,14 +247,15 @@ export function CorrectionsPanel({
         subject: "The correction",
       })
       keepKey.current = true
-      setFeedback({
-        action: failure.signIn,
-        message: failure.message,
-        offerRetry: failure.offerRetry,
-        tone: "error",
+      send({
+        type: "SUBMIT_FAILED",
+        feedback: {
+          action: failure.signIn,
+          message: failure.message,
+          offerRetry: failure.offerRetry,
+          tone: "error",
+        },
       })
-    } finally {
-      setPending(false)
     }
   }
 
@@ -247,11 +283,8 @@ export function CorrectionsPanel({
                 type="radio"
                 value={kind.value}
                 onChange={() => {
-                  setMode(kind.value)
-                  if (kind.value === "reverse_payment") setPaymentId(receipts[0]?.id ?? "")
-                  if (kind.value === "reverse_adjustment") setAdjustmentId(adjustments[0]?.adjustment.id ?? "")
-                  if (kind.value === "void_charge") setChargeId(voidableCharges[0]?.id ?? "")
-                  markDirty()
+                  send({ type: "SELECT_MODE", target: defaultTargetForMode(kind.value), markDirty: true })
+                  resetKeyIfAllowed()
                 }}
               />
               {kind.label}
@@ -264,7 +297,7 @@ export function CorrectionsPanel({
         {mode === "reverse_payment" ? (
           <label className={styles.q}>
             <span>Recorded payment</span>
-            <select name="paymentId" value={paymentId} disabled={pending} onChange={(event) => { setPaymentId(event.target.value); markDirty() }}>
+            <select name="paymentId" value={paymentId} disabled={pending} onChange={(event) => { send({ type: "SELECT_TARGET_ID", id: event.target.value }); resetKeyIfAllowed() }}>
               {receipts.map((receipt) => (
                 <option key={receipt.id} value={receipt.id}>
                   {formatInr(receipt.amountPaise)} · {receipt.receiptReference} · {formatDueDate(receipt.receivedOn)}
@@ -275,7 +308,7 @@ export function CorrectionsPanel({
         ) : mode === "reverse_adjustment" ? (
           <label className={styles.q}>
             <span>Recorded adjustment</span>
-            <select name="adjustmentId" value={adjustmentId} disabled={pending} onChange={(event) => { setAdjustmentId(event.target.value); markDirty() }}>
+            <select name="adjustmentId" value={adjustmentId} disabled={pending} onChange={(event) => { send({ type: "SELECT_TARGET_ID", id: event.target.value }); resetKeyIfAllowed() }}>
               {adjustments.map(({ adjustment, charge }) => (
                 <option key={adjustment.id} value={adjustment.id}>
                   {adjustment.kind.replaceAll("_", " ")} · {formatInr(adjustment.amountPaise)} · {charge.feeReference}
@@ -286,7 +319,7 @@ export function CorrectionsPanel({
         ) : (
           <label className={styles.q}>
             <span>Charge</span>
-            <select ref={chargeRef} name="chargeId" value={chargeId} disabled={pending} onChange={(event) => { setChargeId(event.target.value); markDirty() }}>
+            <select ref={chargeRef} name="chargeId" value={chargeId} disabled={pending} onChange={(event) => { send({ type: "SELECT_TARGET_ID", id: event.target.value }); resetKeyIfAllowed() }}>
               {chargeChoices.map((charge) => (
                 <option key={charge.id} value={charge.id}>{charge.description} · {charge.feeReference}</option>
               ))}
@@ -297,14 +330,14 @@ export function CorrectionsPanel({
         {mode === "manual_credit" || mode === "manual_debit" ? (
           <label className={styles.q}>
             <span>Amount (₹)</span>
-            <input name="amount" ref={amountRef} inputMode="decimal" value={amount} disabled={pending} aria-invalid={invalidField === "amount" || undefined} aria-describedby={invalidField === "amount" ? feedbackId : undefined} onChange={(event) => { setAmount(event.target.value); markDirty() }} />
+            <input name="amount" ref={amountRef} inputMode="decimal" value={amount} disabled={pending} aria-invalid={invalidField === "amount" || undefined} aria-describedby={invalidField === "amount" ? feedbackId : undefined} onChange={(event) => { send({ type: "SET_AMOUNT", amount: event.target.value }); resetKeyIfAllowed() }} />
           </label>
         ) : null}
       </div>
 
       <label className={styles.q}>
         <span>Reason</span>
-        <textarea name="reason" ref={reasonRef} rows={3} value={reason} disabled={pending} aria-invalid={invalidField === "reason" || undefined} aria-describedby={invalidField === "reason" ? feedbackId : undefined} onChange={(event) => { setReason(event.target.value); markDirty() }} />
+        <textarea name="reason" ref={reasonRef} rows={3} value={reason} disabled={pending} aria-invalid={invalidField === "reason" || undefined} aria-describedby={invalidField === "reason" ? feedbackId : undefined} onChange={(event) => { send({ type: "SET_REASON", reason: event.target.value }); resetKeyIfAllowed() }} />
       </label>
       <p className={styles.note}>Use corrections only when a recorded fee or payment needs to be reconciled. Nothing is deleted.</p>
 

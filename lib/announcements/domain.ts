@@ -1,5 +1,6 @@
 import { getAcademyDateKey } from "@/lib/format"
 import type { AnnouncementStatus } from "@/lib/announcements/contracts"
+import { deriveBroadcastLifecycle } from "@/lib/state-machines/domain"
 
 const DAY_IN_MILLISECONDS = 86_400_000
 
@@ -23,9 +24,7 @@ export function getAnnouncementStatus(
   input: { expiresOn: string | null; withdrawnAt: Date | null },
   now = new Date(),
 ): AnnouncementStatus {
-  if (input.withdrawnAt) return "withdrawn"
-  if (input.expiresOn && input.expiresOn < getAcademyDateKey(now)) return "expired"
-  return "active"
+  return deriveBroadcastLifecycle(input, now)
 }
 
 export function isAnnouncementNew(publishedAt: Date, now = new Date()) {

@@ -16,9 +16,11 @@ import {
   formatFinanceDate,
 } from "@/components/financials/player-finance-presentation"
 import { describeSaveFailure } from "@/lib/client/network-failure"
+import { useWorkflowMachine } from "@/lib/client/use-workflow-machine"
 import type { PlayerOnboardingCase } from "@/lib/coach/onboarding"
 import { formatDateKey, formatInr, parseRupeesToPaise } from "@/lib/format"
 import type { OnboardingFinancePreview } from "@/lib/finance/types"
+import { createOnboardingFeePlanMachine } from "@/lib/state-machines/workflows"
 
 import styles from "../player-onboarding-register.module.css"
 import type { SaveFeedback } from "./shared"
@@ -62,6 +64,11 @@ type FeePlanStepFeedback = SaveFeedback & {
   retryAction?: "reset" | "submit"
 }
 
+const onboardingFeePlanMachine = createOnboardingFeePlanMachine<
+  OnboardingFinancePreview,
+  FeePlanStepFeedback
+>()
+
 export function FeePlanStep({
   financeActive,
   item,
@@ -74,10 +81,28 @@ export function FeePlanStep({
   referenceDate: string
 }) {
   const [monthlyFee, setMonthlyFee] = useState("")
-  const [preview, setPreview] = useState<OnboardingFinancePreview | null>(null)
-  const [confirmed, setConfirmed] = useState(false)
-  const [feedback, setFeedback] = useState<FeePlanStepFeedback | null>(null)
-  const [busy, setBusy] = useState(false)
+  const [workflow, send] = useWorkflowMachine(onboardingFeePlanMachine, {
+    kind: "editing",
+    feedback: null,
+  })
+  const preview = workflow.kind === "reviewed" || workflow.kind === "completing"
+    ? workflow.preview
+    : workflow.kind === "resetting"
+      ? workflow.previousPreview
+      : null
+  const confirmed = workflow.kind === "reviewed"
+    ? workflow.confirmed
+    : workflow.kind === "completing"
+      ? true
+      : workflow.kind === "resetting"
+        ? workflow.previousConfirmed
+        : false
+  const feedback = workflow.kind === "editing" || workflow.kind === "reviewed"
+    ? workflow.feedback
+    : null
+  const busy = workflow.kind === "previewing"
+    || workflow.kind === "completing"
+    || workflow.kind === "resetting"
   const monthlyFeeRef = useRef<HTMLInputElement>(null)
   const confirmationRef = useRef<HTMLInputElement>(null)
   const feedbackId = `onboarding-${item.id}-fee-feedback`
@@ -91,8 +116,7 @@ export function FeePlanStep({
 
   async function resetAssignment() {
     if (busy) return
-    setBusy(true)
-    setFeedback(null)
+    send({ type: "START_RESET" })
     let result: Awaited<ReturnType<typeof resetOnboardingSessionAssignmentAction>>
     try {
       result = await resetOnboardingSessionAssignmentAction(item.id)
@@ -103,23 +127,23 @@ export function FeePlanStep({
         unconfirmed: "Check the connection, then reload the page to see whether the session assignment was reset",
         subject: "The session assignment reset",
       })
-      setFeedback({
-        action: failure.signIn,
-        message: failure.message,
-        offerRetry: failure.offerRetry,
-        retryAction: "reset",
-        tone: "error",
+      send({
+        type: "RESET_FAILED",
+        feedback: {
+          action: failure.signIn,
+          message: failure.message,
+          offerRetry: failure.offerRetry,
+          retryAction: "reset",
+          tone: "error",
+        },
       })
       return
-    } finally {
-      setBusy(false)
     }
     if (!result.ok) {
-      setFeedback({ message: result.message, tone: "error" })
+      send({ type: "RESET_FAILED", feedback: { message: result.message, tone: "error" } })
       return
     }
-    setPreview(null)
-    setConfirmed(false)
+    send({ type: "RESET_SUCCEEDED" })
     guard.navigateAfterCommit(() => onSuccess({
       message: `${item.fullName}’s first schedule was cleared. Choose their first schedule and training day again on the Session step.`,
       remove: false,
@@ -190,10 +214,13 @@ export function FeePlanStep({
      */
     const agreedMonthlyFeePaise = parseRupeesToPaise(monthlyFee)
     if (agreedMonthlyFeePaise === null) {
-      setFeedback({
-        field: "monthlyFee",
-        message: "Enter the agreed monthly fee, like 3,500.",
-        tone: "error",
+      send({
+        type: "SET_FEEDBACK",
+        feedback: {
+          field: "monthlyFee",
+          message: "Enter the agreed monthly fee, like 3,500.",
+          tone: "error",
+        },
       })
       monthlyFeeRef.current?.focus()
       return
@@ -206,9 +233,8 @@ export function FeePlanStep({
       agreedMonthlyFeePaise,
       monthlyDueDay: 5,
     }
-    if (!preview) {
-      setBusy(true)
-      setFeedback(null)
+    if (workflow.kind !== "reviewed") {
+      send({ type: "START_PREVIEW" })
       let previewResult: Awaited<ReturnType<typeof previewOnboardingFinanceAction>>
       try {
         previewResult = await previewOnboardingFinanceAction(terms)
@@ -218,51 +244,62 @@ export function FeePlanStep({
           retained: "The agreed monthly fee is still on screen",
           subject: "Working out the fees",
         })
-        setFeedback({
-          action: failure.signIn,
-          message: failure.message,
-          offerRetry: failure.offerRetry,
-          retryAction: "submit",
-          tone: "error",
+        send({
+          type: "PREVIEW_FAILED",
+          feedback: {
+            action: failure.signIn,
+            message: failure.message,
+            offerRetry: failure.offerRetry,
+            retryAction: "submit",
+            tone: "error",
+          },
         })
         return
-      } finally {
-        setBusy(false)
       }
       if (!previewResult.ok) {
-        setFeedback({ message: previewResult.message, tone: "error" })
+        send({
+          type: "PREVIEW_FAILED",
+          feedback: { message: previewResult.message, tone: "error" },
+        })
         return
       }
-      setPreview(previewResult.data)
-      setConfirmed(false)
-      setFeedback({
-        message: previewResult.data.blockers.length
-          ? "Fix the blockers below before completing onboarding."
-          : "Fees worked out. Confirm the training start date to complete onboarding.",
-        tone: previewResult.data.blockers.length ? "error" : "success",
+      send({
+        type: "PREVIEW_SUCCEEDED",
+        preview: previewResult.data,
+        feedback: {
+          message: previewResult.data.blockers.length
+            ? "Fix the blockers below before completing onboarding."
+            : "Fees worked out. Confirm the training start date to complete onboarding.",
+          tone: previewResult.data.blockers.length ? "error" : "success",
+        },
       })
       return
     }
-    if (preview.blockers.length) {
-      setFeedback({ message: "Fix every blocker, then review the fees again.", tone: "error" })
+    if (workflow.preview.blockers.length) {
+      send({
+        type: "SET_FEEDBACK",
+        feedback: { message: "Fix every blocker, then review the fees again.", tone: "error" },
+      })
       return
     }
-    if (!confirmed) {
-      setFeedback({
-        field: "confirmation",
-        message: "Confirm the permanent training start date before completing onboarding.",
-        tone: "error",
+    if (!workflow.confirmed) {
+      send({
+        type: "SET_FEEDBACK",
+        feedback: {
+          field: "confirmation",
+          message: "Confirm the permanent training start date before completing onboarding.",
+          tone: "error",
+        },
       })
       confirmationRef.current?.focus()
       return
     }
-    setBusy(true)
-    setFeedback(null)
+    send({ type: "START_COMPLETE" })
     let result: Awaited<ReturnType<typeof completeOnboardingFinanceAction>>
     try {
       result = await completeOnboardingFinanceAction({
         ...terms,
-        previewFingerprint: preview.fingerprint,
+        previewFingerprint: workflow.preview.fingerprint,
       })
     } catch (error) {
       const failure = describeSaveFailure({
@@ -270,30 +307,32 @@ export function FeePlanStep({
         retained: "The fees are still on screen",
         subject: "The Fee plan",
       })
-      setFeedback({
-        action: failure.signIn,
-        message: failure.message,
-        offerRetry: failure.offerRetry,
-        retryAction: "submit",
-        tone: "error",
+      send({
+        type: "COMPLETE_FAILED",
+        feedback: {
+          action: failure.signIn,
+          message: failure.message,
+          offerRetry: failure.offerRetry,
+          retryAction: "submit",
+          tone: "error",
+        },
       })
       return
-    } finally {
-      setBusy(false)
     }
     if (!result.ok) {
-      if (result.code === "CONFLICT") {
-        setPreview(null)
-        setConfirmed(false)
-      }
-      setFeedback({
-        message: result.code === "CONFLICT"
-          ? `${result.message} Review the fees again.`
-          : result.message,
-        tone: "error",
+      send({
+        type: "COMPLETE_FAILED",
+        invalidatePreview: result.code === "CONFLICT",
+        feedback: {
+          message: result.code === "CONFLICT"
+            ? `${result.message} Review the fees again.`
+            : result.message,
+          tone: "error",
+        },
       })
       return
     }
+    send({ type: "COMPLETE_SUCCEEDED" })
     guard.navigateAfterCommit(() => onSuccess({
       message: `${item.fullName} is fully onboarded. ${result.message}.`,
       remove: true,
@@ -323,9 +362,7 @@ export function FeePlanStep({
           aria-describedby={monthlyFeeInvalid ? feedbackId : `onboarding-${item.id}-fee-help`}
           onChange={(event) => {
             setMonthlyFee(event.target.value)
-            setPreview(null)
-            setConfirmed(false)
-            setFeedback(null)
+            send({ type: "EDIT" })
           }}
         /></span>
         <small className={styles.help} id={`onboarding-${item.id}-fee-help`}>
@@ -370,8 +407,7 @@ export function FeePlanStep({
                 aria-invalid={confirmationInvalid || undefined}
                 aria-describedby={confirmationInvalid ? feedbackId : undefined}
                 onChange={(event) => {
-                  setConfirmed(event.target.checked)
-                  setFeedback(null)
+                  send({ type: "SET_CONFIRMED", confirmed: event.target.checked })
                 }}
               />
               <span>
@@ -402,7 +438,9 @@ export function FeePlanStep({
       <div className={styles.formActions}>
         {item.hasRecords ? null : (
           <button type="button" disabled={busy} onClick={() => void resetAssignment()}>
-            {retryAction === "reset" ? "Reset session assignment again" : "Reset session assignment"}
+            {workflow.kind === "resetting"
+              ? "Resetting…"
+              : retryAction === "reset" ? "Reset session assignment again" : "Reset session assignment"}
           </button>
         )}
         <button
@@ -411,15 +449,17 @@ export function FeePlanStep({
           aria-disabled={awaitingFee || undefined}
           disabled={busy}
         >
-          {busy
-            ? preview ? "Completing…" : "Working out fees…"
-            : retryAction === "submit"
-              ? preview ? "Complete onboarding again" : "Review fees again"
-              : !preview
-                ? "Review fees"
-                : preview.blockers.length
-                  ? "Resolve blockers"
-                  : "Complete onboarding & issue fees"} <ArrowRight aria-hidden="true" />
+          {workflow.kind === "completing"
+            ? "Completing…"
+            : workflow.kind === "previewing"
+              ? "Working out fees…"
+              : retryAction === "submit"
+                ? preview ? "Complete onboarding again" : "Review fees again"
+                : !preview
+                  ? "Review fees"
+                  : preview.blockers.length
+                    ? "Resolve blockers"
+                    : "Complete onboarding & issue fees"} <ArrowRight aria-hidden="true" />
         </button>
       </div>
     </form>

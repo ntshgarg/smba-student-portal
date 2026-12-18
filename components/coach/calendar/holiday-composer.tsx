@@ -7,12 +7,20 @@ import { useSessionPortal } from "@/components/coach/coach-portal-provider"
 import styles from "@/components/coach/sessions/sessions.module.css"
 import { InlineNotice, type ActionFeedback, type InlineNoticeAction } from "@/components/inline-notice"
 import { describeSaveFailure } from "@/lib/client/network-failure"
+import { useWorkflowMachine } from "@/lib/client/use-workflow-machine"
 import { formatDateKey } from "@/lib/format"
 import type { HolidayImpact } from "@/lib/sessions/holidays"
+import { createTwoPhaseCommitMachine } from "@/lib/state-machines/workflows"
 
 const MAX_DATES = 31
 
 type Feedback = { action?: InlineNoticeAction; message: string; tone: "error" | "info" | "success" }
+
+const holidayCommitMachine = createTwoPhaseCommitMachine<HolidayImpact, Feedback>({
+  id: "ui.holiday_commit",
+  name: "Holiday Impact Check & Closure",
+  description: "Two-phase impact-check-then-close workflow for academy holidays.",
+})
 
 /**
  * Every date from `from` to `to` inclusive. A closure is declared over calendar
@@ -94,9 +102,18 @@ export function HolidayComposer({
   const [from, setFrom] = useState(selectedDate)
   const [to, setTo] = useState(selectedDate)
   const [label, setLabel] = useState("")
-  const [impact, setImpact] = useState<HolidayImpact | null>(null)
-  const [busy, setBusy] = useState(false)
-  const [feedback, setFeedback] = useState<Feedback | null>(null)
+  const [workflow, send] = useWorkflowMachine(holidayCommitMachine, {
+    kind: "editing",
+    feedback: null,
+  })
+
+  const impact = workflow.kind === "reviewed" || workflow.kind === "committing"
+    ? workflow.review
+    : null
+  const busy = workflow.kind === "previewing" || workflow.kind === "committing"
+  const feedback = workflow.kind === "editing" || workflow.kind === "reviewed"
+    ? workflow.feedback
+    : null
 
   // It opens in place above the day, so focus goes to its first field rather than staying on the link that opened it.
   useEffect(() => {
@@ -115,48 +132,53 @@ export function HolidayComposer({
       if (to < next.from) setTo(next.from)
     }
     if (next.to !== undefined) setTo(next.to)
-    setImpact(null)
-    setFeedback(null)
+    send({ type: "EDIT" })
   }
 
   async function check() {
     if (busy || rangeInvalid || rangeTooLong) return
-    setBusy(true)
-    setFeedback(null)
+    send({ type: "START_PREVIEW" })
     try {
       const result = await previewAcademyHolidays(dates)
       if (!result.ok) {
-        setFeedback({ message: result.message, tone: "error" })
+        send({ type: "PREVIEW_FAILED", feedback: { message: result.message, tone: "error" } })
         return
       }
-      setImpact(result.data)
+      send({ type: "PREVIEW_SUCCEEDED", review: result.data })
     } catch (error) {
       const failure = describeSaveFailure({
         error,
         retained: "Your dates are still on screen",
         subject: "The check",
       })
-      setFeedback({ action: failure.signIn, message: failure.message, tone: "error" })
-    } finally {
-      setBusy(false)
+      send({
+        type: "PREVIEW_FAILED",
+        feedback: { action: failure.signIn, message: failure.message, tone: "error" },
+      })
     }
   }
 
   async function confirm() {
-    if (busy || !impact) return
+    if (workflow.kind !== "reviewed") return
     if (!label.trim()) {
-      setFeedback({ message: "Name the holiday so the register can show it.", tone: "error" })
+      send({
+        type: "SET_FEEDBACK",
+        feedback: { message: "Name the holiday so the register can show it.", tone: "error" },
+      })
       labelRef.current?.focus()
       return
     }
-    setBusy(true)
-    setFeedback(null)
+    send({ type: "START_COMMIT" })
     try {
       const result = await markAcademyHolidays({ dateKeys: dates, label, viewMonth })
       if (!result.ok) {
-        setFeedback({ message: result.message, tone: "error" })
+        send({
+          type: "COMMIT_FAILED",
+          feedback: { message: result.message, tone: "error" },
+        })
         return
       }
+      send({ type: "COMMIT_SUCCEEDED", feedback: null })
       onNotice({ message: holidayClosedMessage(label, result.data), tone: "success" })
       onClose()
     } catch (error) {
@@ -165,9 +187,10 @@ export function HolidayComposer({
         retained: "Your dates and holiday name are still on screen",
         subject: "The closure",
       })
-      setFeedback({ action: failure.signIn, message: failure.message, tone: "error" })
-    } finally {
-      setBusy(false)
+      send({
+        type: "COMMIT_FAILED",
+        feedback: { action: failure.signIn, message: failure.message, tone: "error" },
+      })
     }
   }
 
@@ -249,7 +272,7 @@ export function HolidayComposer({
               disabled={busy}
               onChange={(event) => {
                 setLabel(event.target.value)
-                setFeedback(null)
+                send({ type: "SET_FEEDBACK", feedback: null })
               }}
             />
           </label>
@@ -328,7 +351,7 @@ export function HolidayComposer({
               onClick={() => void confirm()}
               disabled={busy || impact.totals.datesToClose === 0}
             >
-              {busy ? "Closing…" : label.trim() ? `Close the academy for ${label.trim()}` : "Close the academy"}
+              {workflow.kind === "committing" ? "Closing…" : label.trim() ? `Close the academy for ${label.trim()}` : "Close the academy"}
             </button>
           ) : (
             <button
@@ -337,7 +360,7 @@ export function HolidayComposer({
               onClick={() => void check()}
               disabled={busy || rangeInvalid || rangeTooLong}
             >
-              {busy ? "Checking…" : "Check what this closes"}
+              {workflow.kind === "previewing" ? "Checking…" : "Check what this closes"}
             </button>
           )}
         </div>

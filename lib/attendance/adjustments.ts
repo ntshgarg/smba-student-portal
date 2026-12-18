@@ -31,6 +31,10 @@ import {
 } from "@/lib/sessions/domain"
 import { resolveOccurrenceEligibilityDates } from "@/lib/sessions/occurrence-lineage"
 import { occurrenceHasStarted } from "@/lib/sessions/occurrence-time"
+import {
+  attendanceAdjustmentMachine,
+  deriveAttendanceAdjustmentState,
+} from "@/lib/state-machines/domain"
 
 export type AttendanceAdjustmentRecord = typeof attendanceAdjustments.$inferSelect
 
@@ -506,7 +510,8 @@ export function voidAttendanceAdjustment({
         "adjustmentId",
       )
     }
-    if (adjustment.voidedAt) {
+    const adjustmentState = deriveAttendanceAdjustmentState(adjustment)
+    if (!attendanceAdjustmentMachine.canTransition(adjustmentState, "void")) {
       if (adjustment.voidedByAccountId === coachId) return adjustment
       operationalActionError(
         "CONFLICT",
@@ -514,6 +519,7 @@ export function voidAttendanceAdjustment({
         "adjustmentId",
       )
     }
+    attendanceAdjustmentMachine.assertTransition(adjustmentState, "void")
 
     // `reviewRequiredAt` is kept as a record that it was in review when voided.
     return tx.update(attendanceAdjustments).set({
@@ -543,14 +549,15 @@ export function keepAttendanceAdjustment({
         "adjustmentId",
       )
     }
-    if (adjustment.voidedAt) {
+    const adjustmentState = deriveAttendanceAdjustmentState(adjustment)
+    if (attendanceAdjustmentMachine.isTerminal(adjustmentState)) {
       operationalActionError(
         "CONFLICT",
         "This make-up has already been voided.",
         "adjustmentId",
       )
     }
-    if (!adjustment.reviewRequiredAt) return adjustment
+    if (!attendanceAdjustmentMachine.canTransition(adjustmentState, "clear_review")) return adjustment
     if (!playerHasPresenceForAdjustment(tx, adjustment)) {
       operationalActionError(
         "BUSINESS_RULE",
@@ -558,6 +565,7 @@ export function keepAttendanceAdjustment({
         "adjustmentId",
       )
     }
+    attendanceAdjustmentMachine.assertTransition(adjustmentState, "clear_review")
 
     return tx.update(attendanceAdjustments).set({ reviewRequiredAt: null })
       .where(and(
