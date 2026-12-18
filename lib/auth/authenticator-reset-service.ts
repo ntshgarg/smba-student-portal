@@ -22,6 +22,7 @@ import {
   coachProfiles,
 } from "@/lib/db/schema"
 import { accountIsLive } from "@/lib/auth/account-live"
+import { authenticatorResetMachine } from "@/lib/state-machines/domain"
 
 function platformAdminActive(accountId: string, database: SmbaDatabaseExecutor) {
   return Boolean(database.select({ id: accounts.id }).from(accounts).where(and(
@@ -217,10 +218,11 @@ export function approveAuthenticatorResetRequest(input: {
       .get()?.email
     if (currentRecoveryEmail !== request.recoveryEmail) return null
 
+    const approvedStatus = authenticatorResetMachine.assertTransition("pending", "approve")
     const resolved = tx.update(authAuthenticatorResetRequests).set({
       resolvedAt: now,
       resolvedByAccountId: input.actorAccountId,
-      status: "approved",
+      status: approvedStatus,
       updatedAt: now,
     }).where(and(
       eq(authAuthenticatorResetRequests.id, input.requestId),
@@ -277,10 +279,11 @@ export function rejectAuthenticatorResetRequest(input: {
         gt(authAuthenticatorResetRequests.expiresAt, now),
       )).get()
     if (!request) return false
+    const rejectedStatus = authenticatorResetMachine.assertTransition("pending", "reject")
     const resolved = tx.update(authAuthenticatorResetRequests).set({
       resolvedAt: now,
       resolvedByAccountId: input.actorAccountId,
-      status: "rejected",
+      status: rejectedStatus,
       updatedAt: now,
     }).where(and(
       eq(authAuthenticatorResetRequests.id, input.requestId),

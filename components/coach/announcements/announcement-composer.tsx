@@ -13,6 +13,8 @@ import {
 import { useUnsavedWorkGuard } from "@/components/unsaved-work-guard"
 import type { AnnouncementActionResult } from "@/lib/announcements/contracts"
 import { describeSaveFailure, withSaveDeadline } from "@/lib/client/network-failure"
+import { useWorkflowMachine } from "@/lib/client/use-workflow-machine"
+import { createAnnouncementComposerMachine } from "@/lib/state-machines/workflows"
 
 import { lastDayLabel, whereItShows } from "./announcement-detail"
 import {
@@ -410,10 +412,15 @@ function ReviewDialog({
   )
 }
 
+type PublicationSnapshot = { key: string; payload: string }
+
+const announcementComposerMachine = createAnnouncementComposerMachine<
+  PublicationSnapshot,
+  ActionFeedback
+>()
+
 export function AnnouncementComposer({ academyToday }: { academyToday: string }) {
   const [values, setValues] = useState(EMPTY_VALUES)
-  const [reviewing, setReviewing] = useState(false)
-  const [published, setPublished] = useState(false)
   const [errors, setErrors] = useState<Partial<Record<FieldName, string>>>({})
   /**
    * The publication key and the canonical payload it was minted for. It is held
@@ -422,13 +429,21 @@ export function AnnouncementComposer({ academyToday }: { academyToday: string })
    * key as the same publication only while the payload fingerprint matches and
    * refuses it once it does not; see `publicationForReview`.
    */
-  const [publication, setPublication] = useState(() => ({
+  const [publication, setPublication] = useState<PublicationSnapshot>(() => ({
     key: createMutationKey(),
     payload: publicationPayload(EMPTY_VALUES),
   }))
+  const [workflow, send] = useWorkflowMachine(announcementComposerMachine, {
+    kind: "composing",
+    feedback: null,
+  })
+  const reviewing = workflow.kind === "reviewing"
+  const published = workflow.kind === "published"
   // Reports a publish that failed after the review dialog had gone. A live
   // version is reported from `liveVersions` instead.
-  const [feedback, setFeedback] = useState<ActionFeedback | null>(null)
+  const feedback = workflow.kind === "composing" || workflow.kind === "reviewing"
+    ? workflow.feedback
+    : null
   /** Versions of this notice known to be live while the coach is still here, oldest first. */
   const [liveVersions, setLiveVersions] = useState<LiveVersion[]>([])
   /** Keys a publish was sent with; until its outcome is known it may still land. */
@@ -509,15 +524,14 @@ export function AnnouncementComposer({ academyToday }: { academyToday: string })
       liveVersions,
     })
     if (next !== publication) setPublication(next)
-    setReviewing(true)
+    send({ type: "OPEN_REVIEW", publication: next })
   }
 
   function completePublication(announcementId: string) {
     // A publish retried after its deadline can answer twice; leave once.
     if (leaving.current) return
     leaving.current = announcementId
-    setPublished(true)
-    setReviewing(false)
+    send({ type: "PUBLISH_SUCCEEDED" })
     navigateAfterCommit(() => {
       window.location.replace(
         `/coach/announcements/${encodeURIComponent(announcementId)}?published=1`,
@@ -540,7 +554,7 @@ export function AnnouncementComposer({ academyToday }: { academyToday: string })
         ? { key: createMutationKey(), payload: current.payload }
         : current
     ))
-    setFeedback(null)
+    send({ type: "SET_FEEDBACK", feedback: null })
   }
 
   function recordConflict({ announcementId, key }: { announcementId: string; key: string }) {
@@ -549,7 +563,7 @@ export function AnnouncementComposer({ academyToday }: { academyToday: string })
   }
 
   function handleServerValidation(field: FieldName, message: string) {
-    setReviewing(false)
+    send({ type: "CANCEL_REVIEW" })
     setErrors({ [field]: message })
     focusField(field)
   }
@@ -742,9 +756,9 @@ export function AnnouncementComposer({ academyToday }: { academyToday: string })
 
       {reviewing ? (
         <ReviewDialog
-          onBack={() => setReviewing(false)}
+          onBack={() => send({ type: "CANCEL_REVIEW" })}
           onConflict={recordConflict}
-          onFailureAfterExit={setFeedback}
+          onFailureAfterExit={(nextFeedback) => send({ type: "SET_FEEDBACK", feedback: nextFeedback })}
           onLive={recordLiveVersion}
           onPublished={completePublication}
           onSent={recordSent}

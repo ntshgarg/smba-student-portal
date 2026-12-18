@@ -13,8 +13,10 @@ import {
 import { InlineNotice, type ActionFeedback } from "@/components/inline-notice"
 import { useUnsavedWorkGuard } from "@/components/unsaved-work-guard"
 import { describeSaveFailure } from "@/lib/client/network-failure"
+import { useWorkflowMachine } from "@/lib/client/use-workflow-machine"
 import { formatInr, getAcademyDateKey, parseRupeesToPaise } from "@/lib/format"
 import type { FinanceRapidScope, PaymentMethod } from "@/lib/finance/types"
+import { createTwoPhaseCommitMachine } from "@/lib/state-machines/workflows"
 
 import {
   createAllocationDraft,
@@ -38,6 +40,14 @@ import type {
  * withdraws the retry prompt.
  */
 type SaveFeedback = ActionFeedback & { offerRetry?: boolean }
+
+type PaymentReview = { amountPaise: number }
+
+const paymentCommitMachine = createTwoPhaseCommitMachine<PaymentReview, SaveFeedback>({
+  id: "ui.payment_commit",
+  name: "Payment Preview & Record",
+  description: "Two-phase preview-then-record workflow for Rapid Desk payments.",
+})
 
 function rapidDeskHref({
   query,
@@ -81,15 +91,28 @@ function PaymentForm({
   const [externalReference, setExternalReference] = useState("")
   const [internalNote, setInternalNote] = useState("")
   const [allocationValues, setAllocationValues] = useState<Record<string, string>>({})
-  const [reviewedAmountPaise, setReviewedAmountPaise] = useState<number | null>(null)
   const [dirty, setDirty] = useState(false)
-  const [pending, setPending] = useState<"preview" | "record" | null>(null)
-  const [feedback, setFeedback] = useState<SaveFeedback | null>(null)
+  const [workflow, send] = useWorkflowMachine(paymentCommitMachine, {
+    kind: "editing",
+    feedback: null,
+  })
   // Set when the refusal belongs to the amount box rather than to the request,
   // so the field can carry `aria-invalid` and point at the message.
   const [amountInvalid, setAmountInvalid] = useState(false)
   const amountRef = useRef<HTMLInputElement>(null)
   const requestKey = useIdempotencyKey()
+
+  const reviewedAmountPaise = workflow.kind === "reviewed" || workflow.kind === "committing"
+    ? workflow.review.amountPaise
+    : null
+  const pending = workflow.kind === "previewing"
+    ? "preview"
+    : workflow.kind === "committing"
+      ? "record"
+      : null
+  const feedback = workflow.kind === "editing" || workflow.kind === "reviewed"
+    ? workflow.feedback
+    : null
 
   const totalOutstandingPaise = payableCharges.reduce(
     (total, charge) => total + charge.outstandingPaise,
@@ -118,23 +141,24 @@ function PaymentForm({
 
   function resetMutation() {
     requestKey.reset()
-    setFeedback(null)
+    send({ type: "SET_FEEDBACK", feedback: null })
     setDirty(true)
   }
 
   function editAmount(nextAmount: string) {
     setAmount(nextAmount)
     setAmountInvalid(false)
-    setReviewedAmountPaise(null)
     setAllocationValues({})
-    resetMutation()
+    send({ type: "EDIT" })
+    requestKey.reset()
+    setDirty(true)
   }
 
   async function reviewAllocation() {
     if (pending) return
     const amountPaise = parseRupeesToPaise(amount)
     if (amountPaise === null) {
-      setFeedback({ message: "Enter a valid payment amount", tone: "error" })
+      send({ type: "SET_FEEDBACK", feedback: { message: "Enter a valid payment amount", tone: "error" } })
       setAmountInvalid(true)
       amountRef.current?.focus()
       return
@@ -144,14 +168,14 @@ function PaymentForm({
     if (reviewedAmountPaise === null && !receivedOnChosen.current) {
       setReceivedOn(getAcademyDateKey())
     }
-    setPending("preview")
+    send({ type: "START_PREVIEW" })
     try {
       const result = await previewPaymentAllocationsAction({
         amountPaise,
         playerId: player.playerId,
       })
       if (!result.ok) {
-        setFeedback({ message: result.message, tone: "error" })
+        send({ type: "PREVIEW_FAILED", feedback: { message: result.message, tone: "error" } })
         if (result.field === "amountPaise") {
           setAmountInvalid(true)
           amountRef.current?.focus()
@@ -166,8 +190,7 @@ function PaymentForm({
         id: charge.id,
         amountPaise: suggested.get(charge.id) ?? 0,
       }))))
-      setReviewedAmountPaise(result.data.amountPaise)
-      setFeedback(null)
+      send({ type: "PREVIEW_SUCCEEDED", review: { amountPaise: result.data.amountPaise } })
       setDirty(true)
     } catch (error) {
       const failure = describeSaveFailure({
@@ -175,22 +198,23 @@ function PaymentForm({
         retained: "The amount you entered is still on screen",
         subject: "The allocation review",
       })
-      setFeedback({
-        action: failure.signIn,
-        message: failure.message,
-        offerRetry: failure.offerRetry,
-        tone: "error",
+      send({
+        type: "PREVIEW_FAILED",
+        feedback: {
+          action: failure.signIn,
+          message: failure.message,
+          offerRetry: failure.offerRetry,
+          tone: "error",
+        },
       })
-    } finally {
-      setPending(null)
     }
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (pending || reviewedAmountPaise === null || !allocationValidation?.ok) {
+    if (workflow.kind !== "reviewed" || !allocationValidation?.ok) {
       if (allocationValidation && !allocationValidation.ok) {
-        setFeedback({ message: allocationValidation.message, tone: "error" })
+        send({ type: "SET_FEEDBACK", feedback: { message: allocationValidation.message, tone: "error" } })
         if (allocationValidation.fieldId) {
           document.getElementById(`payment-allocation-${allocationValidation.fieldId}`)?.focus()
         }
@@ -198,7 +222,8 @@ function PaymentForm({
       return
     }
 
-    setPending("record")
+    const amountPaise = workflow.review.amountPaise
+    send({ type: "START_COMMIT" })
     try {
       const result = await recordAllocatedPaymentAction({
         allocations: allocationValidation.allocations.map((allocation) => {
@@ -209,7 +234,7 @@ function PaymentForm({
             expectedChargeRevision: charge.revision,
           }
         }),
-        amountPaise: reviewedAmountPaise,
+        amountPaise,
         externalReference: externalReference.trim() || undefined,
         internalNote: internalNote.trim() || undefined,
         method,
@@ -223,17 +248,20 @@ function PaymentForm({
           // split was made against the old fees and can never be saved, so
           // load the current fees and ask for a fresh review. Recalculate
           // alone used to keep failing until the page was reloaded.
-          setReviewedAmountPaise(null)
           setAllocationValues({})
           requestKey.reset()
-          setFeedback({
-            message: "This player's fees changed since the desk opened. The current fees are now shown. Review the allocation again.",
-            tone: "error",
+          send({
+            type: "COMMIT_FAILED",
+            keepReview: false,
+            feedback: {
+              message: "This player's fees changed since the desk opened. The current fees are now shown. Review the allocation again.",
+              tone: "error",
+            },
           })
           router.refresh()
           return
         }
-        setFeedback(resultFeedback(result))
+        send({ type: "COMMIT_FAILED", feedback: resultFeedback(result) })
         return
       }
       requestKey.reset()
@@ -242,7 +270,7 @@ function PaymentForm({
       setExternalReference("")
       setInternalNote("")
       setAllocationValues({})
-      setReviewedAmountPaise(null)
+      send({ type: "COMMIT_SUCCEEDED", feedback: null })
       onRecorded(result.message)
     } catch (error) {
       const failure = describeSaveFailure({
@@ -250,14 +278,15 @@ function PaymentForm({
         retained: "The payment details are still on screen",
         subject: "The payment",
       })
-      setFeedback({
-        action: failure.signIn,
-        message: failure.message,
-        offerRetry: failure.offerRetry,
-        tone: "error",
+      send({
+        type: "COMMIT_FAILED",
+        feedback: {
+          action: failure.signIn,
+          message: failure.message,
+          offerRetry: failure.offerRetry,
+          tone: "error",
+        },
       })
-    } finally {
-      setPending(null)
     }
   }
 

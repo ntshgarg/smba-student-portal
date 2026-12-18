@@ -31,6 +31,7 @@ import {
   coachProfiles,
   playerEnrollments,
 } from "@/lib/db/schema"
+import { registrationApprovalMachine } from "@/lib/state-machines/domain"
 import {
   extendActivationClaim,
   saveActivationClaim,
@@ -675,9 +676,14 @@ export function approveRegistration(
       rolePrefixed: approvingAcademyId === HEAD_COACH_ACADEMY_ID,
     })
 
+    const approvedStatus = registrationApprovalMachine.assertTransition(
+      registration.approvalStatus,
+      "approve",
+    )
+
     tx.update(accounts).set({
       role: registration.requestedRole,
-      approvalStatus: "approved",
+      approvalStatus: approvedStatus,
       approvedAt: now,
       approvedByAccountId: coachAccountId,
       updatedAt: now,
@@ -751,8 +757,9 @@ export function rejectRegistration(
 ) {
   requireHeadAdminAccess(coachAccountId, { database })
   database.transaction((tx) => {
+    const rejectedStatus = registrationApprovalMachine.assertTransition("pending", "reject")
     const result = tx.update(accounts).set({
-      approvalStatus: "rejected",
+      approvalStatus: rejectedStatus,
       rejectedAt: now,
       rejectedByAccountId: coachAccountId,
       updatedAt: now,
@@ -791,8 +798,9 @@ export function undoRegistrationRejection(
 ) {
   requireHeadAdminAccess(coachAccountId, { database })
   database.transaction((tx) => {
+    const restoredStatus = registrationApprovalMachine.assertTransition("rejected", "undo_rejection")
     const result = tx.update(accounts).set({
-      approvalStatus: "pending",
+      approvalStatus: restoredStatus,
       rejectedAt: null,
       rejectedByAccountId: null,
       updatedAt: now,
