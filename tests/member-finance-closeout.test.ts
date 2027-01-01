@@ -16,6 +16,7 @@ describe("member archival financial closeout", () => {
   let finance: typeof import("@/lib/finance/service")
   let memberService: typeof import("@/lib/coach/member-service")
   let schema: typeof import("@/lib/db/schema")
+  let training: typeof import("@/lib/training/changes")
 
   const coachId = "00000000-0000-4000-8000-000000000001"
   const now = new Date("2026-08-20T10:00:00+05:30")
@@ -104,17 +105,16 @@ describe("member archival financial closeout", () => {
     return { agreement, playerId }
   }
 
-  function archive(playerId: string) {
+  function archiveRequest(playerId: string) {
     const expectedRevision = database.select({ revision: schema.playerEnrollments.recordRevision })
       .from(schema.playerEnrollments)
       .where(eq(schema.playerEnrollments.accountId, playerId)).get()?.revision
     if (expectedRevision === undefined) throw new Error("The member enrollment is unavailable.")
-    return memberService.archiveMemberRecord({
-      coachId,
-      database,
-      input: { memberId: playerId, expectedRevision },
-      now,
-    })
+    return { coachId, database, input: { memberId: playerId, expectedRevision }, now }
+  }
+
+  function archive(playerId: string) {
+    return memberService.archiveMemberRecord(archiveRequest(playerId))
   }
 
   beforeAll(async () => {
@@ -124,6 +124,7 @@ describe("member archival financial closeout", () => {
     finance = await import("@/lib/finance/service")
     memberService = await import("@/lib/coach/member-service")
     schema = await import("@/lib/db/schema")
+    training = await import("@/lib/training/changes")
     const { prepareDatabase } = await import("@/lib/db/setup")
     database = prepareDatabase({ seed: true })
     finance.activateFinance({
@@ -272,7 +273,7 @@ describe("member archival financial closeout", () => {
       outstandingPaise: 0,
     })
   })
-  it("refuses to archive a player whose trained month was never billed", () => {
+  it("refuses an unissued month but permits archive after its fee is voided as a waiver", () => {
     const { agreement, playerId } = createPlayer("Unbilled Month Player", "SMBA-CLSEABCF")
     // They trained 1-10 August and left before any August fee was issued.
     database.update(schema.sessionAssignments).set({ effectiveFrom: "2026-08-01", effectiveTo: "2026-08-10" })
@@ -304,7 +305,117 @@ describe("member archival financial closeout", () => {
     expect(archive(playerId)).toMatchObject({
       ok: false,
       code: "FEES_NOT_ISSUED",
+      month: { period: "2026-08", label: "August 2026" },
       message: expect.stringContaining("August 2026"),
+    })
+
+    const context = { coachId, createId, database, now }
+    finance.prepareMonthlyCharges({ period: "2026-08", idempotencyKey: "member-closeout-issue-to-waive" }, context)
+    const monthlyCharge = finance.getCoachFinancePlayerRecord(playerId, context)?.monthlyCharges
+      .find((fee) => fee.billingPeriod === "2026-08")
+    if (!monthlyCharge) throw new Error("The August fee was not issued.")
+    finance.voidCharge({
+      chargeId: monthlyCharge.id,
+      expectedChargeRevision: monthlyCharge.recordRevision,
+      idempotencyKey: "member-closeout-void-month",
+      reason: "Approved August waiver",
+    }, context)
+    expect(memberService.checkMemberArchiveRecord(archiveRequest(playerId))).toEqual({ ok: true })
+    expect(archive(playerId)).toEqual({ ok: true, memberId: playerId })
+  })
+
+  it("walks a training closure through kept fees, issuance and settlement, and rechecks when archiving", () => {
+    const { agreement, playerId } = createPlayer("Archive Readiness Player", "SMBA-CLSEABCG")
+    // Start with a live place and a past session whose monthly fee has yet to be issued.
+    database.update(schema.sessionAssignments).set({ effectiveFrom: "2026-08-01", effectiveTo: null })
+      .where(eq(schema.sessionAssignments.accountId, playerId)).run()
+    database.update(schema.playerEnrollments).set({ status: "active", trainingStartOn: "2026-08-01" })
+      .where(eq(schema.playerEnrollments.accountId, playerId)).run()
+    database.update(schema.sessionOccurrences)
+      .set({ occurrenceDate: "2026-08-05", startsAt: new Date("2026-08-05T06:00:00+05:30") })
+      .where(eq(schema.sessionOccurrences.id, `${playerId}:occurrence`)).run()
+    database.update(schema.feeAgreements).set({ effectiveFrom: "2026-08-01" })
+      .where(eq(schema.feeAgreements.id, agreement.id)).run()
+
+    const context = { coachId, createId, database, now }
+    const registrationCharge = finance.getCoachFinancePlayerRecord(playerId, context)?.registrationCharge
+    if (!registrationCharge) throw new Error("The registration Charge is unavailable.")
+    finance.applyChargeAdjustment({
+      chargeId: registrationCharge.id,
+      kind: "manual_credit",
+      amountPaise: registrationCharge.outstandingPaise,
+      reason: "Approved registration waiver",
+      idempotencyKey: "archive-readiness-registration-waiver",
+    }, context)
+
+    const check = () => memberService.checkMemberArchiveRecord(archiveRequest(playerId))
+    expect(check()).toMatchObject({ ok: false, code: "ACTIVE_ASSIGNMENTS" })
+
+    training.endTrainingNow({ playerId, stopFees: false }, context)
+    expect(check()).toEqual(archive(playerId))
+    expect(check()).toMatchObject({
+      ok: false,
+      code: "FINANCIAL_CLOSEOUT_REQUIRED",
+      hasOpenFeePlan: true,
+      hasOutstandingBalance: false,
+    })
+
+    training.stopFeePlan({ playerId }, context)
+    expect(check()).toEqual(archive(playerId))
+    expect(check()).toMatchObject({
+      ok: false,
+      code: "FEES_NOT_ISSUED",
+      month: { period: "2026-08", label: "August 2026" },
+    })
+
+    finance.prepareMonthlyCharges({ period: "2026-08", idempotencyKey: "archive-readiness-issue" }, context)
+    const amountPaise = finance.getCoachFinancePlayerRecord(playerId, context)?.currentBalancePaise ?? 0
+    expect(amountPaise).toBeGreaterThan(0)
+    const unpaid = {
+      ok: false,
+      code: "FINANCIAL_CLOSEOUT_REQUIRED",
+      hasOpenFeePlan: false,
+      hasOutstandingBalance: true,
+      outstandingPaise: amountPaise,
+    }
+    expect(check()).toEqual(unpaid)
+
+    const pay = (mutationId: string) => finance.recordAllocatedPayment({
+      playerId,
+      amountPaise,
+      receivedOn: "2026-08-20",
+      method: "upi",
+      allocations: finance.previewPaymentAllocations({ playerId, amountPaise }, context).allocations,
+      mutationId,
+    }, context)
+    const firstPayment = pay("00000000-0000-4000-8000-000000009002")
+    const reviewed = archiveRequest(playerId)
+    expect(memberService.checkMemberArchiveRecord(reviewed)).toEqual({ ok: true })
+    expect(database.select().from(schema.accounts)
+      .where(eq(schema.accounts.id, playerId)).get()?.archivedAt).toBeNull()
+    expect(archiveRequest(playerId).input.expectedRevision).toBe(reviewed.input.expectedRevision)
+    expect(database.select().from(schema.authMethods).where(and(
+      eq(schema.authMethods.accountId, playerId),
+      isNull(schema.authMethods.revokedAt),
+    )).all()).toHaveLength(1)
+
+    finance.reversePayment({
+      paymentId: firstPayment.receipt.id,
+      reason: "Payment was entered in error",
+      idempotencyKey: "archive-readiness-payment-correction",
+    }, context)
+    // Payments do not bump the Members revision. Confirm still has to re-read the ledger.
+    expect(memberService.archiveMemberRecord(reviewed)).toEqual(unpaid)
+    expect(database.select().from(schema.accounts)
+      .where(eq(schema.accounts.id, playerId)).get()?.archivedAt).toBeNull()
+
+    const settled = pay("00000000-0000-4000-8000-000000009003")
+    expect(check()).toEqual({ ok: true })
+    expect(archive(playerId)).toEqual({ ok: true, memberId: playerId })
+    expect(finance.getCoachFinancePlayerRecord(playerId, context)).toMatchObject({
+      archived: true,
+      currentBalancePaise: 0,
+      receipts: expect.arrayContaining([expect.objectContaining({ id: settled.receipt.id })]),
     })
   })
 })

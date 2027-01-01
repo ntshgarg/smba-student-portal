@@ -1,5 +1,6 @@
 "use client"
 
+import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { useState } from "react"
 
@@ -30,10 +31,12 @@ function monthOnly(period: string) {
 }
 
 export function PrepareFees({
+  archiveReturnHref,
   currentPeriod,
   period,
   preparation,
 }: {
+  archiveReturnHref?: string
   /** The academy's current month; a later month's fees are not issued yet. */
   currentPeriod: string
   period: string
@@ -86,6 +89,12 @@ export function PrepareFees({
 
   return (
     <section aria-label={`Issue ${periodLabel(period)} fees`}>
+      {archiveReturnHref ? (
+        <p className={styles.note}>
+          Review &amp; issue applies to all ready fees for this month.{" "}
+          <Link className={styles.plainLink} href={archiveReturnHref}>Return to member profile</Link>
+        </p>
+      ) : null}
       {reviewOpen && canIssue ? (
         <div className={styles.confirm}>
           <h2>Issue {periodLabel(period)} fees</h2>

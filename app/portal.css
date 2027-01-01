@@ -5897,12 +5897,12 @@ details[open] > :not(summary) {
   font-size: var(--type-utility-meta);
 }
 
-.coach-member-access-actions button {
+.coach-member-access-actions button[data-archive-confirm] {
   border-color: color-mix(in srgb, var(--red) 40%, transparent);
   color: var(--red);
 }
 
-.coach-member-access-actions button:disabled {
+.coach-member-access-actions button[aria-disabled="true"] {
   opacity: 0.6;
 }
 

@@ -1,8 +1,9 @@
 "use client"
 
-import { usePathname, useSearchParams } from "next/navigation"
+import { usePathname, useRouter, useSearchParams } from "next/navigation"
 import { useEffect, useMemo, useRef, useState } from "react"
 
+import { checkMemberArchiveAction } from "@/app/coach/actions"
 import { useMemberDirectoryPortal } from "@/components/coach/coach-portal-provider"
 import {
   draftFromPlayer,
@@ -11,9 +12,10 @@ import {
   type MemberDraft,
 } from "@/components/coach/members/directory/member-draft"
 import { useMemberTraining } from "@/components/coach/members/directory/member-training-context"
-import type {
-  MemberEditor,
-  MemberFeedback,
+import {
+  memberArchiveFeedback,
+  type MemberEditor,
+  type MemberFeedback,
 } from "@/components/coach/members/directory/shared"
 import { buildMemberDirectoryIndex } from "@/components/coach/members/member-directory-index"
 import {
@@ -33,15 +35,14 @@ import {
 } from "@/components/coach/members/member-window"
 import type { ActionFeedback } from "@/components/inline-notice"
 import { useUnsavedWorkGuard } from "@/components/unsaved-work-guard"
-import { describeSaveFailure } from "@/lib/client/network-failure"
+import { describeSaveFailure, signInInNewTab } from "@/lib/client/network-failure"
 import { useWorkflowMachine } from "@/lib/client/use-workflow-machine"
 import type {
   AcademyStaffMember,
-  ArchiveMemberResult,
+  ArchiveMemberBlocker,
   MemberField,
   PlayerMemberRecord,
 } from "@/lib/coach/types"
-import { formatDateKey, formatInr } from "@/lib/format"
 import { termFinishedToMove } from "@/lib/sessions/term"
 import { createMemberDirectoryFocusMachine } from "@/lib/state-machines/workflows"
 import {
@@ -49,41 +50,9 @@ import {
   academyPlansFor,
   type AcademyPlan,
 } from "@/lib/training/academy-plans"
-import type { MemberScheduledChange } from "@/lib/training/member-summaries"
 import { onboardingFinished } from "@/lib/coach/onboarding"
 
 const memberDirectoryFocusMachine = createMemberDirectoryFocusMachine<MemberDraft, DraftErrors>()
-
-/**
- * How to end the fee plan Archive refused over, naming the action the record
- * actually offers (member-training-actions.tsx): Stop fees only for a player
- * with no place and nothing booked; End training while they still have a
- * place; a booked change has to be dealt with first.
- */
-export function feePlanEndRoute(
-  scheduled: Pick<MemberScheduledChange, "effectiveOn" | "kind" | "stopFees"> | null,
-  hasPlace: boolean,
-) {
-  if (scheduled?.kind === "end" && scheduled.stopFees) {
-    return `wait for the End training booked for ${formatDateKey(scheduled.effectiveOn, { day: "numeric", month: "short", weekday: undefined, year: "numeric" })}, which ends the player’s Fee plan`
-  }
-  if (scheduled) return "cancel the booked change on the Training tab, then end the player’s Fee plan with Stop fees on the Fees tab"
-  if (hasPlace) return "end the player’s Fee plan with End training on the Training tab (Stop fees after this month)"
-  return "end the player’s Fee plan with Stop fees on the Fees tab"
-}
-
-export function financialCloseoutMessage(
-  result: Extract<ArchiveMemberResult, { code: "FINANCIAL_CLOSEOUT_REQUIRED" }>,
-  route = feePlanEndRoute(null, false),
-) {
-  if (result.hasOpenFeePlan && result.hasOutstandingBalance) {
-    return `Resolve ${formatInr(result.outstandingPaise)} outstanding before archiving, and ${route}`
-  }
-  if (result.hasOpenFeePlan) {
-    return `Before archiving, ${route}`
-  }
-  return `Resolve ${formatInr(result.outstandingPaise)} outstanding before archiving`
-}
 
 /**
  * Every piece of Member Directory state lives here rather than in the rows that
@@ -106,6 +75,7 @@ export function financialCloseoutMessage(
  */
 export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
   const pathname = usePathname()
+  const router = useRouter()
   const searchParams = useSearchParams()
   const {
     archiveMember,
@@ -134,6 +104,7 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
   const deepLinkedMemberId = requestedMemberId && playerById.has(requestedMemberId)
     ? requestedMemberId
     : null
+  const archiveReturnMemberId = searchParams.get("memberTab") === "profile" ? deepLinkedMemberId : null
   const [filtersOpen, setFiltersOpen] = useState(false)
   const [memberPage, setMemberPage] = useState(() => initialMemberPage(Number(searchParams.get("page"))))
   const [focus, sendFocus] = useWorkflowMachine(
@@ -148,7 +119,11 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
   const draft = focus.kind === "editing" || focus.kind === "saving" ? focus.draft : null
   const errors = focus.kind === "editing" || focus.kind === "saving" ? focus.errors : {}
   const isSaving = focus.kind === "saving"
-  const archivingMemberId = focus.kind === "archiving" ? focus.memberId : null
+  const archivePending = focus.kind === "reviewing_archive"
+    ? { memberId: focus.memberId, step: "review" as const }
+    : focus.kind === "archiving"
+      ? { memberId: focus.memberId, step: "archive" as const }
+      : null
   const memberFormRef = useRef<HTMLFormElement>(null)
   const directorySummaryRef = useRef<HTMLHeadingElement>(null)
   const editButtonRefs = useRef(new Map<string, HTMLButtonElement>())
@@ -404,6 +379,7 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
       setMemberPage(initialMemberPage(page))
       const parameters = new URLSearchParams(window.location.search)
       parameters.delete("player")
+      parameters.delete("memberTab")
       if (page > 1) parameters.set("page", String(page))
       else parameters.delete("page")
       window.history.replaceState(null, "", memberDirectoryHref(pathname, parameters.toString()))
@@ -417,6 +393,7 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
     setRevealedContacts(new Set())
     const parameters = new URLSearchParams(window.location.search)
     parameters.set("player", memberId)
+    parameters.delete("memberTab")
     window.history.replaceState(null, "", memberDirectoryHref(pathname, parameters.toString()))
   }
 
@@ -533,41 +510,66 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
     }
   }
 
+  function showArchiveBlocker(memberId: string, blocker: ArchiveMemberBlocker) {
+    setMemberFeedback(memberArchiveFeedback(memberId, blocker))
+  }
+
+  async function reviewArchive(player: PlayerMemberRecord) {
+    if (focus.kind === "saving" || focus.kind === "reviewing_archive" || focus.kind === "archiving") return
+    const memberId = player.member.id
+    const expectedRevision = player.training.recordRevision
+    sendFocus({ type: "START_ARCHIVE_REVIEW", memberId })
+    setMemberFeedback(null)
+    try {
+      const review = await checkMemberArchiveAction({ memberId, expectedRevision })
+      if (!review.ok) {
+        if (review.code === "SESSION_EXPIRED") {
+          setMemberFeedback({ memberId, tone: "error", message: review.message, action: signInInNewTab })
+        } else {
+          showArchiveBlocker(memberId, review)
+          if (review.code === "STALE_RECORD") router.refresh()
+        }
+        return
+      }
+      setMemberFeedback({
+        memberId,
+        archiveReadyRevision: expectedRevision,
+        message: "No blockers found. You can archive this member.",
+        tone: "info",
+      })
+    } catch {
+      setMemberFeedback({
+        memberId,
+        message: "Could not check whether this member can be archived. Nothing was changed. Try Review archive again.",
+        tone: "error",
+      })
+    } finally {
+      sendFocus({ type: "ARCHIVE_REVIEW_FINISHED" })
+    }
+  }
+
   async function handleArchive(player: PlayerMemberRecord) {
-    if (focus.kind === "archiving" || focus.kind === "saving") return
+    const memberId = player.member.id
+    const expectedRevision = player.training.recordRevision
+    if (
+      focus.kind === "saving"
+      || focus.kind === "reviewing_archive"
+      || focus.kind === "archiving"
+      || memberFeedback?.memberId !== memberId
+      || memberFeedback.archiveReadyRevision !== expectedRevision
+    ) return
     const confirmed = window.confirm(
       `Archive ${player.member.fullName}? Their portal access will be revoked, while attendance and reports remain preserved.`,
     )
     if (!confirmed) return
 
-    sendFocus({ type: "START_ARCHIVE", memberId: player.member.id })
+    sendFocus({ type: "START_ARCHIVE", memberId })
     setMemberFeedback(null)
     try {
-      const result = await archiveMember({
-        memberId: player.member.id,
-        expectedRevision: player.training.recordRevision,
-      })
+      const result = await archiveMember({ memberId, expectedRevision })
       if (!result.ok) {
         sendFocus({ type: "ARCHIVE_FAILED" })
-        if (result.code === "FINANCIAL_CLOSEOUT_REQUIRED") {
-          setMemberFeedback({
-            memberId: player.member.id,
-            message: financialCloseoutMessage(result, feePlanEndRoute(
-              memberTraining?.summaries[player.member.id]?.scheduled ?? null,
-              sessionAssignments.some((assignment) => (
-                assignment.playerId === player.member.id && assignment.effectiveTo === null
-              )),
-            )),
-            recoveryHref: `/coach/financials/players/${encodeURIComponent(player.member.id)}`,
-            tone: "error",
-          })
-          return
-        }
-        setMemberFeedback({
-          memberId: player.member.id,
-          message: result.message,
-          tone: "error",
-        })
+        showArchiveBlocker(memberId, result)
         return
       }
       sendFocus({ type: "ARCHIVE_SUCCEEDED" })
@@ -588,10 +590,8 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
       })
       setMemberFeedback({
         action: failure.signIn,
-        memberId: player.member.id,
+        memberId,
         message: failure.message,
-        offerRetry: failure.offerRetry,
-        retryAction: "archive",
         tone: "error",
       })
     }
@@ -674,7 +674,8 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
 
   return {
     activeFilterCount,
-    archivingMemberId,
+    archivePending,
+    archiveReturnMemberId,
     directoryCount,
     filteredStaff,
     role,
@@ -696,6 +697,7 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
     openMember,
     players,
     resetFilters,
+    reviewArchive,
     revealContact,
     goToPage,
     page,

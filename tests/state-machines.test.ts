@@ -456,7 +456,14 @@ describe("UI workflow machines", () => {
     const saved = machine.transition(saving, { type: "SAVE_SUCCEEDED" })
     expect(saved).toEqual({ kind: "expanded", memberId: "p-1" })
 
-    const archiving = machine.transition(saved, { type: "START_ARCHIVE", memberId: "p-1" })
+    const reviewingArchive = machine.transition(saved, { type: "START_ARCHIVE_REVIEW", memberId: "p-1" })
+    expect(reviewingArchive).toEqual({ kind: "reviewing_archive", memberId: "p-1" })
+    expect(machine.transition(reviewingArchive, { type: "COLLAPSE" })).toBe(reviewingArchive)
+    expect(machine.transition(reviewingArchive, { type: "START_ARCHIVE", memberId: "p-1" })).toBe(reviewingArchive)
+    const afterReview = machine.transition(reviewingArchive, { type: "ARCHIVE_REVIEW_FINISHED" })
+    expect(afterReview).toEqual({ kind: "expanded", memberId: "p-1" })
+
+    const archiving = machine.transition(afterReview, { type: "START_ARCHIVE", memberId: "p-1" })
     expect(machine.transition(archiving, { type: "COLLAPSE" })).toBe(archiving)
     expect(machine.transition(archiving, { type: "ARCHIVE_SUCCEEDED" })).toEqual({ kind: "idle" })
   })

@@ -31,12 +31,14 @@ import type {
   ArchiveCoachResult,
   ArchiveMemberInput,
   ArchiveMemberResult,
+  MemberArchiveReview,
   MemberMutationResult,
   UpdateMemberInput,
 } from "@/lib/coach/types"
 import {
   archiveCoachRecord,
   archiveMemberRecord,
+  checkMemberArchiveRecord,
   updateMemberRecord,
 } from "@/lib/coach/member-service"
 import { isValidDateKey } from "@/lib/date-keys"
@@ -250,6 +252,16 @@ export async function archiveMemberAction(
   })
   if (result.ok) revalidateAcademyData()
   return result
+}
+
+export async function checkMemberArchiveAction(
+  input: ArchiveMemberInput,
+): Promise<MemberArchiveReview | SessionExpiredFailure> {
+  return runCoachAction((coach) => checkMemberArchiveRecord({
+    coachId: coach.subjectId,
+    database: initializeDatabase(),
+    input,
+  }))
 }
 
 export async function archiveCoachAction(

@@ -37,11 +37,13 @@ export function MemberDetailRow({
   editor,
   feedback,
   holdsPlace,
-  isArchiving,
+  archivePending,
+  initialTab,
   isEditing,
   onArchive,
   onBeginEdit,
   onRevealContact,
+  onReviewArchive,
   player,
   sessionTimes,
   setContactLinkRef,
@@ -53,11 +55,13 @@ export function MemberDetailRow({
   feedback: MemberFeedback | null
   /** Any schedule place, open or ended. */
   holdsPlace: boolean
-  isArchiving: boolean
+  archivePending: "review" | "archive" | null
+  initialTab?: "profile"
   isEditing: boolean
   onArchive: (player: PlayerMemberRecord) => Promise<void>
   onBeginEdit: (player: PlayerMemberRecord) => void
   onRevealContact: (memberId: string) => void
+  onReviewArchive: (player: PlayerMemberRecord) => Promise<void>
   player: PlayerMemberRecord
   sessionTimes: string[]
   setContactLinkRef: (memberId: string, node: HTMLAnchorElement | null) => void
@@ -66,12 +70,20 @@ export function MemberDetailRow({
   const memberId = player.member.id
   const financeActive = Boolean(useMemberTraining()?.financeActive)
   const tabs: RecordTab[] = financeActive ? ["training", "fees", "profile"] : ["training", "profile"]
-  const [tab, setTab] = useState<RecordTab>(isEditing ? "profile" : "training")
+  const [tab, setTab] = useState<RecordTab>(isEditing ? "profile" : initialTab ?? "training")
   const hasActiveAssignments = sessionTimes.length > 0
+  const archiveReady = feedback?.archiveReadyRevision !== undefined
+    && feedback.archiveReadyRevision === player.training.recordRevision
+  const visibleFeedback = feedback?.archiveReadyRevision !== undefined && !archiveReady ? null : feedback
   const retryAction = feedback?.offerRetry
     ? feedback.retryAction
     : undefined
   const tabId = (item: RecordTab) => `member-${memberId}-tab-${item}`
+
+  function openTab(next: RecordTab) {
+    setTab(next)
+    document.getElementById(tabId(next))?.focus()
+  }
 
   function onTabKey(event: KeyboardEvent<HTMLButtonElement>) {
     const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0
@@ -79,8 +91,7 @@ export function MemberDetailRow({
     if (!step && !edge) return
     event.preventDefault()
     const next = edge ?? tabs[(tabs.indexOf(tab) + step + tabs.length) % tabs.length]
-    setTab(next)
-    document.getElementById(tabId(next))?.focus()
+    openTab(next)
   }
 
   return (
@@ -157,12 +168,12 @@ export function MemberDetailRow({
                 </button>
               </div>
               <MemberAccessActions
-                hasActiveAssignments={hasActiveAssignments}
-                isArchiving={isArchiving}
-                onArchive={onArchive}
-                player={player}
-                recoveryHref={feedback?.recoveryHref}
-                retryAction={retryAction}
+                archiveReady={archiveReady}
+                nextTab={financeActive || feedback?.archiveNextTab !== "fees" ? feedback?.archiveNextTab : undefined}
+                onArchive={() => void onArchive(player)}
+                onOpenTab={openTab}
+                onReview={() => void onReviewArchive(player)}
+                pending={archivePending}
               />
             </>
           )
@@ -170,10 +181,10 @@ export function MemberDetailRow({
 
         {!isEditing ? (
           <InlineNotice
-            action={feedback?.action}
-            message={feedback?.message ?? null}
+            action={visibleFeedback?.action}
+            message={visibleFeedback?.message ?? null}
             reserveSpace={false}
-            tone={feedback?.tone ?? "info"}
+            tone={visibleFeedback?.tone ?? "info"}
           />
         ) : null}
       </div>

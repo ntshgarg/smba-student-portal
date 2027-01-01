@@ -25,7 +25,8 @@ import type { AcademyStaffMember } from "@/lib/coach/types"
 export function MemberDirectory({ staff = [] }: { staff?: AcademyStaffMember[] }) {
   const {
     activeFilterCount,
-    archivingMemberId,
+    archivePending,
+    archiveReturnMemberId,
     beginEditing,
     directoryFeedback,
     directorySummaryRef,
@@ -45,6 +46,7 @@ export function MemberDirectory({ staff = [] }: { staff?: AcademyStaffMember[] }
     openMember,
     players,
     resetFilters,
+    reviewArchive,
     revealContact,
     revealedContacts,
     sessionTimesByPlayer,
@@ -121,11 +123,13 @@ export function MemberDirectory({ staff = [] }: { staff?: AcademyStaffMember[] }
                         editor={editor}
                         feedback={memberFeedback?.memberId === memberId ? memberFeedback : null}
                         holdsPlace={earliestByPlayer.has(memberId)}
-                        isArchiving={archivingMemberId === memberId}
+                        archivePending={archivePending?.memberId === memberId ? archivePending.step : null}
+                        initialTab={archiveReturnMemberId === memberId ? "profile" : undefined}
                         isEditing={editingMemberId === memberId}
                         onArchive={handleArchive}
                         onBeginEdit={beginEditing}
                         onRevealContact={revealContact}
+                        onReviewArchive={reviewArchive}
                         player={player}
                         sessionTimes={sessionTimes}
                         setContactLinkRef={setContactLinkRef}

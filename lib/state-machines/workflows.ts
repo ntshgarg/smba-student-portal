@@ -575,6 +575,7 @@ export type MemberDirectoryFocusState<Draft, Errors> =
     readonly draft: Draft
     readonly errors: Errors
   }
+  | { readonly kind: "reviewing_archive"; readonly memberId: string }
   | { readonly kind: "archiving"; readonly memberId: string }
 
 export type MemberDirectoryFocusEvent<Draft, Errors> =
@@ -593,6 +594,8 @@ export type MemberDirectoryFocusEvent<Draft, Errors> =
   | { readonly type: "START_SAVE" }
   | { readonly type: "SAVE_SUCCEEDED" }
   | { readonly type: "SAVE_FAILED"; readonly errors?: Errors }
+  | { readonly type: "START_ARCHIVE_REVIEW"; readonly memberId: string }
+  | { readonly type: "ARCHIVE_REVIEW_FINISHED" }
   | { readonly type: "START_ARCHIVE"; readonly memberId: string }
   | { readonly type: "ARCHIVE_SUCCEEDED" }
   | { readonly type: "ARCHIVE_FAILED" }
@@ -605,23 +608,26 @@ export function createMemberDirectoryFocusMachine<Draft, Errors>(): WorkflowMach
     id: "ui.member_directory_focus",
     name: "Member Directory Focus & Edit",
     description:
-      "Couples card expansion, profile editing, save in-flight, and archive in-flight into one discriminated union.",
-    states: ["idle", "expanded", "editing", "saving", "archiving"],
+      "Couples card expansion, profile editing, save in-flight, archive review in-flight, and archive commit in-flight into one discriminated union.",
+    states: ["idle", "expanded", "editing", "saving", "reviewing_archive", "archiving"],
     invariants: [
       "editing and saving always carry a non-null memberId, revision, and draft together.",
-      "saving and archiving are mutually exclusive and block switching or collapsing the active member.",
+      "saving, reviewing_archive, and archiving are mutually exclusive and block switching or collapsing the active member.",
       "Editing always belongs to the currently expanded member.",
     ],
     reduce(state, event) {
+      const busy = state.kind === "saving"
+        || state.kind === "reviewing_archive"
+        || state.kind === "archiving"
       switch (event.type) {
         case "COLLAPSE":
-          if (state.kind === "saving" || state.kind === "archiving") return state
+          if (busy) return state
           return { kind: "idle" }
         case "EXPAND":
-          if (state.kind === "saving" || state.kind === "archiving") return state
+          if (busy) return state
           return { kind: "expanded", memberId: event.memberId }
         case "START_EDIT":
-          if (state.kind === "saving" || state.kind === "archiving") return state
+          if (busy) return state
           return {
             kind: "editing",
             memberId: event.memberId,
@@ -659,8 +665,14 @@ export function createMemberDirectoryFocusMachine<Draft, Errors>(): WorkflowMach
             draft: state.draft,
             errors: event.errors ?? state.errors,
           }
+        case "START_ARCHIVE_REVIEW":
+          if (busy) return state
+          return { kind: "reviewing_archive", memberId: event.memberId }
+        case "ARCHIVE_REVIEW_FINISHED":
+          if (state.kind !== "reviewing_archive") return state
+          return { kind: "expanded", memberId: state.memberId }
         case "START_ARCHIVE":
-          if (state.kind === "saving" || state.kind === "archiving") return state
+          if (busy) return state
           return { kind: "archiving", memberId: event.memberId }
         case "ARCHIVE_SUCCEEDED":
           if (state.kind !== "archiving") return state
