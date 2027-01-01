@@ -1,5 +1,10 @@
 import type { TrainingBatch, TrainingProgramme } from "@/lib/sessions/types"
 
+export function memberArchiveProfileHref(memberId: string) {
+  const search = new URLSearchParams({ player: memberId, memberTab: "profile" })
+  return `/coach/members?${search}`
+}
+
 export const memberDirectoryLevels: TrainingProgramme[] = [
   "Beginner",
   "Intermediate",

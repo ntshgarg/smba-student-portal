@@ -3,8 +3,8 @@ import type {
   MemberDraft,
 } from "@/components/coach/members/directory/member-draft"
 import type { ActionFeedback } from "@/components/inline-notice"
-import type { PlayerMemberRecord } from "@/lib/coach/types"
-import { formatDateKey } from "@/lib/format"
+import type { ArchiveMemberBlocker, PlayerMemberRecord } from "@/lib/coach/types"
+import { formatDateKey, formatInr } from "@/lib/format"
 
 /**
  * Saving edits and archiving share one notice, so `retryAction` names which of
@@ -14,8 +14,55 @@ import { formatDateKey } from "@/lib/format"
 export type MemberFeedback = ActionFeedback & {
   memberId: string
   offerRetry?: boolean
-  recoveryHref?: string
-  retryAction?: "archive" | "save"
+  archiveReadyRevision?: number
+  archiveNextTab?: "training" | "fees"
+  retryAction?: "save"
+}
+
+export function memberArchiveFeedback(memberId: string, blocker: ArchiveMemberBlocker): MemberFeedback {
+  if (blocker.code === "FINANCIAL_CLOSEOUT_REQUIRED") {
+    const steps = [
+      blocker.hasOpenFeePlan ? "Use Stop fees on the member’s Fees tab to close the fee plan." : null,
+      blocker.hasOutstandingBalance ? `Resolve ${formatInr(blocker.outstandingPaise)} outstanding in the Fee Record.` : null,
+      "Then review archive again.",
+    ]
+    return {
+      memberId,
+      message: steps.filter(Boolean).join(" "),
+      tone: "error",
+      ...(blocker.hasOpenFeePlan ? { archiveNextTab: "fees" as const } : {}),
+      ...(blocker.hasOutstandingBalance ? {
+        action: {
+          href: `/coach/financials/players/${encodeURIComponent(memberId)}?from=member-archive`,
+          label: "Open Fee Record",
+        },
+      } : {}),
+    }
+  }
+  if (blocker.code === "FEES_NOT_ISSUED") {
+    const search = new URLSearchParams({
+      view: "fees",
+      mode: "monthly",
+      period: blocker.month.period,
+      status: "not_prepared",
+      archiveMember: memberId,
+    })
+    return {
+      memberId,
+      message: blocker.message,
+      tone: "error",
+      action: {
+        href: `/coach/financials/records?${search}`,
+        label: `Review ${blocker.month.label} fees`,
+      },
+    }
+  }
+  return {
+    memberId,
+    message: blocker.message,
+    tone: "error",
+    ...(blocker.code === "ACTIVE_ASSIGNMENTS" ? { archiveNextTab: "training" as const } : {}),
+  }
 }
 
 /**

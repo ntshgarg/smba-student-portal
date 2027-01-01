@@ -194,6 +194,11 @@ export function EndSchedulePanel({
                 {names(inOnboarding)} {inOnboarding.length === 1 ? "has" : "have"} not finished Player onboarding. Ending the schedule takes them off it too; finish their onboarding afterwards.
               </p>
             ) : null}
+            {roster.some((player) => !player.placeElsewhere && !player.onAnotherSchedule) ? (
+              <p className={formStyles.help}>
+                To archive a player who is leaving, open their Profile in Members and select Review archive after ending this schedule.
+              </p>
+            ) : null}
           </div>
           {preview.bookedOnto.length ? (
             <div className={formStyles.field}>

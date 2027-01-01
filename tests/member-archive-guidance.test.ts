@@ -1,24 +1,36 @@
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it } from "vitest"
 
-vi.mock("@/app/coach/members/training-actions", () => ({}))
-vi.mock("@/components/coach/coach-portal-provider", () => ({}))
+import { memberArchiveFeedback } from "@/components/coach/members/directory/shared"
 
-import { archiveBlockedNote } from "@/components/coach/members/directory/member-access-actions"
+describe("the next step for closing out member fees", () => {
+  it("keeps the coach on the member record when only the fee plan needs closing", () => {
+    const feedback = memberArchiveFeedback("member", {
+      ok: false,
+      code: "FINANCIAL_CLOSEOUT_REQUIRED",
+      hasOpenFeePlan: true,
+      hasOutstandingBalance: false,
+      outstandingPaise: 0,
+    })
 
-describe("the archive note on a member record", () => {
-  it("names when archiving opens after End training is booked", () => {
-    const note = archiveBlockedNote(true, { effectiveOn: "2026-12-01", kind: "end" })
-    expect(note).toContain("Training ends after November 2026. Archiving opens from 1 December 2026")
-    expect(note).toContain("They have left already")
+    expect(feedback.archiveNextTab).toBe("fees")
+    expect(feedback.message).toContain("Stop fees")
+    expect(feedback.action).toBeUndefined()
   })
 
-  it("still names it when the place has already closed", () => {
-    expect(archiveBlockedNote(false, { effectiveOn: "2026-12-01", kind: "end" }))
-      .toContain("Archiving opens from 1 December 2026")
-    // End training is not offered without a place, so the note does not send them there.
-    const closed = archiveBlockedNote(false, { effectiveOn: "2026-12-01", kind: "end" })
-    expect(closed).toContain("Cancel scheduled change")
-    expect(closed).not.toContain("They have left already")
-    expect(archiveBlockedNote(false, null)).toBeNull()
+  it("opens the fee record without offering Stop fees once the plan is closed", () => {
+    const feedback = memberArchiveFeedback("member/1", {
+      ok: false,
+      code: "FINANCIAL_CLOSEOUT_REQUIRED",
+      hasOpenFeePlan: false,
+      hasOutstandingBalance: true,
+      outstandingPaise: 150000,
+    })
+
+    expect(feedback.message).toContain("₹1,500 outstanding")
+    expect(feedback.archiveNextTab).toBeUndefined()
+    expect(feedback.action).toEqual({
+      label: "Open Fee Record",
+      href: "/coach/financials/players/member%2F1?from=member-archive",
+    })
   })
 })

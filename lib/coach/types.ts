@@ -156,8 +156,7 @@ export type ArchiveCoachResult =
       message: string
     }
 
-export type ArchiveMemberResult =
-  | { ok: true; memberId: string }
+export type ArchiveMemberBlocker =
   | {
       ok: false
       code: "FINANCIAL_CLOSEOUT_REQUIRED"
@@ -167,6 +166,16 @@ export type ArchiveMemberResult =
     }
   | {
       ok: false
-      code: "STALE_RECORD" | "ACTIVE_ASSIGNMENTS" | "FEES_NOT_ISSUED" | "NOT_FOUND"
+      code: "FEES_NOT_ISSUED"
+      month: { period: string; label: string }
       message: string
     }
+  | {
+      ok: false
+      code: "STALE_RECORD" | "ACTIVE_ASSIGNMENTS" | "NOT_FOUND"
+      message: string
+    }
+
+export type MemberArchiveReview = { ok: true } | ArchiveMemberBlocker
+
+export type ArchiveMemberResult = { ok: true; memberId: string } | ArchiveMemberBlocker
