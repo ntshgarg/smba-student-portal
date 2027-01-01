@@ -84,16 +84,17 @@ function stepEnvironment(step: string) {
   return kept.join("\n")
 }
 
-// The body of the one `script: |` block, dedented so it can be run. Blank lines
+// The body of a `script: |` block, dedented so it can be run. Blank lines
 // inside the block carry no indentation, so they are kept and the block ends at
 // the first non-blank line that is indented less than twelve.
-function classificationScript(workflow: string) {
+function githubScript(workflow: string, name: string) {
+  const step = workflowSteps(workflow).find((part) => stepName(part) === name) ?? ""
   const marker = "\n          script: |\n"
-  const start = workflow.indexOf(marker)
+  const start = step.indexOf(marker)
   expect(start).toBeGreaterThan(-1)
 
   const kept: string[] = []
-  for (const line of workflow.slice(start + marker.length).split("\n")) {
+  for (const line of step.slice(start + marker.length).split("\n")) {
     if (line.trim() === "") {
       kept.push("")
       continue
@@ -154,7 +155,7 @@ async function classify(payload: unknown, api: ClassificationApi) {
     "context",
     "github",
     "core",
-    `return (async () => {\n${classificationScript(readWorkflow())}\n})()`,
+    `return (async () => {\n${githubScript(readWorkflow(), "Classify the deployed commit as trusted code or not")}\n})()`,
   ) as (context: unknown, github: unknown, core: unknown) => Promise<void>
 
   await run(context, github, core)
@@ -273,10 +274,86 @@ describe("the classification the workflow runs", () => {
       failWith: "Bad credentials",
     })
 
-    // Fails closed on the secret and green on the check: a red mark that no
-    // commit can fix is the thing this workflow already refuses to produce.
+    // A classification error must keep the secret off the wire.
     expect(outputs.trusted).toBe("false")
     expect(outputs.reason).toContain("Bad credentials")
+  })
+})
+
+describe("preview smoke commit status", () => {
+  async function publish({
+    deploymentState = "success", env = {}, supersededBy, sha = branchSha,
+  }: {
+    deploymentState?: string
+    env?: Environment
+    supersededBy?: "deployment" | "status"
+    sha?: string
+  }) {
+    const repo = { owner: "ntshgarg", repo: "smba-student-portal" }
+    const deployment = { sha, id: 101, created_at: "2026-12-18T21:02:11Z" }
+    const deploymentStatus = { id: 201, state: deploymentState }
+    const createCommitStatus = vi.fn()
+    const listDeployments = vi.fn().mockResolvedValue({
+      data: supersededBy === "deployment"
+        ? [{ ...deployment, id: 102, creator: { login: "vercel[bot]" } }]
+        : [],
+    })
+    const github = {
+      rest: {
+        repos: {
+          createCommitStatus,
+          listDeployments,
+          listDeploymentStatuses: vi.fn().mockResolvedValue({
+            data: [{ id: supersededBy === "status" ? 202 : deploymentStatus.id }],
+          }),
+        },
+      },
+    }
+    const summary = { addHeading: () => summary, addRaw: () => summary, write: vi.fn() }
+    const core = { notice: vi.fn(), setFailed: vi.fn(), summary }
+    const context = {
+      payload: { deployment, deployment_status: deploymentStatus },
+      repo,
+      runId: 42,
+      serverUrl: "https://github.com",
+      sha: "c".repeat(40),
+    }
+    const script = githubScript(readWorkflow(), "Publish the preview smoke status")
+    const run = new Function(
+      "context", "github", "core", "process", `return (async () => {\n${script}\n})()`,
+    ) as (...args: unknown[]) => Promise<void>
+    await run(context, github, core, { env: { ...env, GITHUB_RUN_ATTEMPT: "2" } })
+    return { createCommitStatus, listDeployments, setFailed: core.setFailed }
+  }
+
+  it.each([
+    { env: { PROBE_OUTCOME: "success", SMOKE_RESULT: "success" }, state: "success", label: "Verified" },
+    { env: { PROBE_OUTCOME: "failure", SMOKE_RESULT: "failure" }, state: "failure", label: "Failed" },
+    { deploymentState: "error", state: "failure", label: "Failed" },
+    { env: { TRUSTED: "false", SMOKE_RESULT: "success" }, state: "error", label: "Not verified" },
+    { env: { BYPASS_CONFIGURED: "false", SMOKE_RESULT: "success" }, state: "error", label: "Not verified" },
+    { env: { SMOKE_RESULT: "failure" }, state: "error", label: "Not verified" },
+  ])("publishes $label on the deployment SHA", async ({ state, label, ...input }) => {
+    const { createCommitStatus } = await publish(input)
+    expect(createCommitStatus).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      sha: branchSha,
+      context: "Preview smoke",
+      state,
+      description: expect.stringMatching(`^${label}:`),
+      target_url: "https://github.com/ntshgarg/smba-student-portal/actions/runs/42/attempts/2",
+    }))
+  })
+
+  it.each(["deployment", "status"] as const)("ignores a result superseded by a newer %s", async (supersededBy) => {
+    const { createCommitStatus } = await publish({ supersededBy })
+    expect(createCommitStatus).not.toHaveBeenCalled()
+  })
+
+  it("never falls back to a branch or the workflow SHA", async () => {
+    const { createCommitStatus, listDeployments, setFailed } = await publish({ sha: "HEAD" })
+    expect(setFailed).toHaveBeenCalledOnce()
+    expect(listDeployments).not.toHaveBeenCalled()
+    expect(createCommitStatus).not.toHaveBeenCalled()
   })
 })
 
