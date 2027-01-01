@@ -956,7 +956,15 @@ function EndForm({
           () => leftAlready
             ? endTrainingNowAction({ playerId, stopFees: financeActive && stopFees })
             : scheduleEndOfTrainingAction({ nextMonthStart, playerId, stopFees: financeActive && stopFees }),
-          () => leftAlready ? "Training ended today" : `Training ends after ${thisMonth}`,
+          () => {
+            if (!leftAlready) {
+              return `Training ends after ${thisMonth}. Once the booked end applies, open Profile and select Review archive.`
+            }
+            if (financeActive && !stopFees) {
+              return "Training ended today. The fee plan was kept. To close it, use Stop fees on the Fees tab once any bookings are cleared. Then open Profile and select Review archive."
+            }
+            return "Training ended today. To check what still needs to be done before archiving, open Profile and select Review archive."
+          },
         )
       }}
       summary={[
@@ -1006,8 +1014,8 @@ function EndForm({
  * Stop fees for a player on no schedule whose fee plan was kept (head coach,
  * 12 Nov 2026). The same ending as End training's "Stop fees": the plan ends
  * after this month, a plan due to start next month never bills, and fees
- * already issued do not change. Archive then has nothing left to wait for
- * but money owed.
+ * already issued do not change. Unissued billable months and unpaid fees
+ * can still block archive.
  */
 function StopFeesForm({
   busy,
@@ -1037,7 +1045,7 @@ function StopFeesForm({
       onConfirm={() => {
         void onSubmit(
           () => stopFeePlanAction({ playerId }),
-          () => `Fees stop after ${thisMonth}`,
+          () => "Fee plan closed. Any fees still to issue or pay need to be resolved. Open Profile and select Review archive.",
         )
       }}
       summary={[

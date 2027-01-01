@@ -15,8 +15,10 @@ import { academyToday } from "@/lib/clock"
 import type {
   ArchiveCoachInput,
   ArchiveCoachResult,
+  ArchiveMemberBlocker,
   ArchiveMemberInput,
   ArchiveMemberResult,
+  MemberArchiveReview,
   MemberField,
   MemberMutationResult,
   PlayerMemberRecord,
@@ -38,7 +40,7 @@ import {
   sessionSeries,
   trainingChanges,
 } from "@/lib/db/schema"
-import { readFirstUnissuedMonthLabel, readPlayerFinancialCloseoutState } from "@/lib/finance/service"
+import { readFirstUnissuedMonth, readPlayerFinancialCloseoutState } from "@/lib/finance/service"
 import { getAcademyDateKey } from "@/lib/format"
 import { loadOpenPlaces } from "@/lib/sessions/open-places"
 import { formatTermDate, playerTrainingStatus } from "@/lib/sessions/term"
@@ -431,6 +433,113 @@ export function updateMemberRecord({
   }, { behavior: "immediate" })
 }
 
+/** Use the same ordered checks for the coach's review and the final write. */
+function readMemberArchiveBlocker(
+  tx: SmbaDatabaseExecutor,
+  input: ArchiveMemberInput,
+  now: Date,
+): ArchiveMemberBlocker | null {
+  if (!input || typeof input !== "object"
+    || typeof input.memberId !== "string"
+    || !input.memberId.trim()) {
+    return { ok: false, code: "NOT_FOUND", message: "Player account was not found." }
+  }
+
+  const current = tx.select({ recordRevision: playerEnrollments.recordRevision })
+    .from(accounts)
+    .innerJoin(playerEnrollments, eq(playerEnrollments.accountId, accounts.id))
+    .where(and(
+      eq(accounts.id, input.memberId),
+      eq(accounts.role, "player"),
+      eq(accounts.approvalStatus, "approved"),
+      isNull(accounts.archivedAt),
+    ))
+    .get()
+  if (!current) return { ok: false, code: "NOT_FOUND", message: "Player account was not found." }
+  if (!Number.isInteger(input.expectedRevision)
+    || input.expectedRevision < 0
+    || current.recordRevision !== input.expectedRevision) {
+    return {
+      ok: false,
+      code: "STALE_RECORD",
+      message: "This member changed elsewhere. Review archive again after the record refreshes.",
+    }
+  }
+
+  const activeAssignment = tx.select({ id: sessionAssignments.id })
+    .from(sessionAssignments)
+    .where(and(
+      eq(sessionAssignments.accountId, input.memberId),
+      isNull(sessionAssignments.effectiveTo),
+    ))
+    .get()
+  if (activeAssignment) {
+    return {
+      ok: false,
+      code: "ACTIVE_ASSIGNMENTS",
+      message: "This player still has an open schedule place, even if the term has finished. Use End training on the Training tab, or wait for a booked end to apply.",
+    }
+  }
+  // Nothing booked may be left behind on an archived player: a booked start
+  // would put them back on a schedule, and a booked end (left behind when
+  // their place closed some other way) would fail on its day.
+  const booked = tx.select({ effectiveOn: trainingChanges.effectiveOn, kind: trainingChanges.kind })
+    .from(trainingChanges)
+    .where(and(
+      eq(trainingChanges.playerAccountId, input.memberId),
+      eq(trainingChanges.status, "scheduled"),
+    ))
+    .get()
+  if (booked) {
+    return {
+      ok: false,
+      code: "ACTIVE_ASSIGNMENTS",
+      message: booked.kind === "change"
+        ? `Training is booked to start on ${formatTermDate(booked.effectiveOn)}. Use Cancel scheduled change on the Training tab before archiving.`
+        : booked.effectiveOn <= getAcademyDateKey(now)
+          // Its day has come; it applies when a page next opens, and after a
+          // fault it is tried again an hour later (lib/training/changes.ts).
+          ? `An End training booked for ${formatTermDate(booked.effectiveOn)} has not been applied yet. A retry can take up to an hour after a temporary failure. Check the booking on the Training tab or use Cancel scheduled change there.`
+          : `An End training is booked for ${formatTermDate(booked.effectiveOn)}. Wait for it to apply, or use Cancel scheduled change on the Training tab.`,
+    }
+  }
+
+  const financialCloseout = readPlayerFinancialCloseoutState(tx, input.memberId, now)
+  if (financialCloseout.hasOpenFeePlan || financialCloseout.hasOutstandingBalance) {
+    return {
+      ok: false,
+      code: "FINANCIAL_CLOSEOUT_REQUIRED",
+      ...financialCloseout,
+    }
+  }
+  const month = readFirstUnissuedMonth(tx, input.memberId, now)
+  if (month) {
+    return {
+      ok: false,
+      code: "FEES_NOT_ISSUED",
+      month,
+      message: `${month.label} fees have not been issued for this member. In Fees, use Review & issue for that month. Then resolve any balance and review archive again.`,
+    }
+  }
+
+  return null
+}
+
+export function checkMemberArchiveRecord({
+  coachId,
+  database,
+  input,
+  now = new Date(),
+}: {
+  coachId: string
+  database: SmbaDatabase
+  input: ArchiveMemberInput
+  now?: Date
+}): MemberArchiveReview {
+  requireHeadAdminAccess(coachId, { database })
+  return readMemberArchiveBlocker(database, input, now) ?? { ok: true }
+}
+
 export function archiveMemberRecord({
   coachId,
   database,
@@ -443,87 +552,9 @@ export function archiveMemberRecord({
   now?: Date
 }): ArchiveMemberResult {
   requireHeadAdminAccess(coachId, { database })
-  if (!input || typeof input !== "object"
-    || typeof input.memberId !== "string"
-    || !input.memberId.trim()) {
-    return { ok: false, code: "NOT_FOUND", message: "Player account was not found." }
-  }
   return database.transaction((tx) => {
-    const current = tx.select({ recordRevision: playerEnrollments.recordRevision })
-      .from(accounts)
-      .innerJoin(playerEnrollments, eq(playerEnrollments.accountId, accounts.id))
-      .where(and(
-        eq(accounts.id, input.memberId),
-        eq(accounts.role, "player"),
-        eq(accounts.approvalStatus, "approved"),
-        isNull(accounts.archivedAt),
-      ))
-      .get()
-    if (!current) return { ok: false, code: "NOT_FOUND", message: "Player account was not found." }
-    if (!Number.isInteger(input.expectedRevision)
-      || input.expectedRevision < 0
-      || current.recordRevision !== input.expectedRevision) {
-      return {
-        ok: false,
-        code: "STALE_RECORD",
-        message: "This member changed elsewhere. Close and reopen the record before archiving.",
-      }
-    }
-
-    const activeAssignment = tx.select({ id: sessionAssignments.id })
-      .from(sessionAssignments)
-      .where(and(
-        eq(sessionAssignments.accountId, input.memberId),
-        isNull(sessionAssignments.effectiveTo),
-      ))
-      .get()
-    if (activeAssignment) {
-      return {
-        ok: false,
-        code: "ACTIVE_ASSIGNMENTS",
-        message: "End the player’s active sessions before archiving their membership.",
-      }
-    }
-    // Nothing booked may be left behind on an archived player: a booked start
-    // would put them back on a schedule, and a booked end (left behind when
-    // their place closed some other way) would fail on its day.
-    const booked = tx.select({ effectiveOn: trainingChanges.effectiveOn, kind: trainingChanges.kind })
-      .from(trainingChanges)
-      .where(and(
-        eq(trainingChanges.playerAccountId, input.memberId),
-        eq(trainingChanges.status, "scheduled"),
-      ))
-      .get()
-    if (booked) {
-      return {
-        ok: false,
-        code: "ACTIVE_ASSIGNMENTS",
-        message: booked.kind === "change"
-          ? `Training is booked to start on ${formatTermDate(booked.effectiveOn)}. Cancel that booked change in Members before archiving this member.`
-          : booked.effectiveOn <= getAcademyDateKey(now)
-            // Its day has come; it applies when a page next opens, and after a
-            // fault it is tried again an hour later (lib/training/changes.ts).
-            ? `An End training booked for ${formatTermDate(booked.effectiveOn)} has not been applied yet. It is applied when a page next opens, which can take up to an hour after a fault. Try again later, or cancel it in Members, before archiving this member.`
-            : `An End training is booked for ${formatTermDate(booked.effectiveOn)}. Cancel it in Members, or wait until that day, before archiving this member.`,
-      }
-    }
-
-    const financialCloseout = readPlayerFinancialCloseoutState(tx, input.memberId, now)
-    if (financialCloseout.hasOpenFeePlan || financialCloseout.hasOutstandingBalance) {
-      return {
-        ok: false,
-        code: "FINANCIAL_CLOSEOUT_REQUIRED",
-        ...financialCloseout,
-      }
-    }
-    const unissuedMonth = readFirstUnissuedMonthLabel(tx, input.memberId, now)
-    if (unissuedMonth) {
-      return {
-        ok: false,
-        code: "FEES_NOT_ISSUED",
-        message: `${unissuedMonth} fees are not issued for this member yet (a voided fee counts as not issued). Issue them in Financials before archiving, or they can never be billed.`,
-      }
-    }
+    const blocker = readMemberArchiveBlocker(tx, input, now)
+    if (blocker) return blocker
 
     /*
      * The identity key is released, not kept. `registrationStandingFor` reports

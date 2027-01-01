@@ -18,11 +18,13 @@ function recordPaymentHref(ledger: PlayerFinancialLedgerView) {
 }
 
 export function FinancialPlayerRecordWorkspace({
+  archiveReturnHref,
   backHref,
   canRecordPayment,
   ledger,
   period,
 }: {
+  archiveReturnHref?: string
   backHref: string
   /**
    * Whether the payment desk opens this player, by the desk's own rule
@@ -41,7 +43,9 @@ export function FinancialPlayerRecordWorkspace({
   return (
     <div className={`${styles.page} page-shell`}>
       <div className={styles.back}>
-        <Link href={backHref}><ArrowLeft aria-hidden="true" /> Back to Fees</Link>
+        <Link href={archiveReturnHref ?? backHref}>
+          <ArrowLeft aria-hidden="true" /> {archiveReturnHref ? "Return to member profile" : "Back to Fees"}
+        </Link>
       </div>
       <h1 className="sr-only">Fee record for {ledger.fullName}</h1>
       <PlayerLedger

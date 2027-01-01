@@ -6,6 +6,7 @@ import {
   type FinancialRecordsView,
 } from "@/components/coach/financials/financial-records-workspace"
 import { PrepareFees } from "@/components/coach/financials/prepare-fees"
+import { memberArchiveProfileHref } from "@/components/coach/members/member-directory-query"
 import { isValidDateKey, isValidMonthKey } from "@/lib/attendance/domain"
 import { requireHeadAdminPage } from "@/lib/auth/current-coach"
 import { initializeDatabase } from "@/lib/db/client"
@@ -158,6 +159,7 @@ export default async function FinancialRecordsPage({
 
   if (view === "fees") {
     const mode = validMode(queryValue(params, "mode"))
+    const archiveMemberId = queryValue(params, "archiveMember")
     const scope = validScope(queryValue(params, "scope"))
     const statusValue = queryValue(params, "status")
     const statuses = registerStatusesFor(statusValue)
@@ -211,7 +213,9 @@ export default async function FinancialRecordsPage({
             view,
           }),
           preparation: preparation
-            ? <PrepareFees currentPeriod={academyCurrentMonth()} period={period} preparation={preparation} />
+            ? <PrepareFees currentPeriod={academyCurrentMonth()} period={period} preparation={preparation}
+              archiveReturnHref={archiveMemberId ? memberArchiveProfileHref(archiveMemberId) : undefined}
+            />
             : null,
           rows: register.rows.map((row) => ({
             ...row,

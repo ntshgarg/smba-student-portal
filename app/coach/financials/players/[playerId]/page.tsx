@@ -2,6 +2,7 @@ import { notFound, redirect } from "next/navigation"
 
 import { FinancialPlayerRecordWorkspace } from "@/components/coach/financials/financial-player-record-workspace"
 import { toPlayerFinancialLedgerView } from "@/components/coach/financials/view-model"
+import { memberArchiveProfileHref } from "@/components/coach/members/member-directory-query"
 import { isValidMonthKey } from "@/lib/attendance/domain"
 import { requireHeadAdminPage } from "@/lib/auth/current-coach"
 import { initializeDatabase } from "@/lib/db/client"
@@ -88,6 +89,9 @@ export default async function FinancialPlayerRecordPage({
       canRecordPayment={canRecordPayment}
       ledger={ledger}
       period={period}
+      archiveReturnHref={firstValue(query.from) === "member-archive" && !ledger.archived
+        ? memberArchiveProfileHref(playerId)
+        : undefined}
     />
   )
 }

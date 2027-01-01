@@ -4666,7 +4666,7 @@ export function readPlayerFinancialCloseoutState(
  * counts as decided -- waived, as a voided registration fee already is --
  * otherwise a waived month blocked Archive until it was billed after all.
  */
-export function readFirstUnissuedMonthLabel(
+export function readFirstUnissuedMonth(
   database: SmbaDatabaseExecutor,
   playerId: string,
   now = new Date(),
@@ -4682,9 +4682,15 @@ export function readFirstUnissuedMonthLabel(
     )).all().map((row) => row.period))
   for (let period = activation.trackingMonth; period <= current; period = nextMonth(period)) {
     if (voidedPeriods.has(period)) continue
-    if (playersAwaitingMonthlyFee(database, period, now).has(playerId)) return monthKeyLabel(period)
+    if (playersAwaitingMonthlyFee(database, period, now).has(playerId)) {
+      return { period, label: monthKeyLabel(period) }
+    }
   }
   return null
+}
+
+export function readFirstUnissuedMonthLabel(database: SmbaDatabaseExecutor, playerId: string, now?: Date) {
+  return readFirstUnissuedMonth(database, playerId, now)?.label ?? null
 }
 
 export function resolveExistingRegistrationFee(

@@ -62,10 +62,6 @@ import {
 } from "@/components/coach/calendar/end-schedule-panel"
 import { MemberTrainingActions } from "@/components/coach/members/directory/member-training-actions"
 import { MemberTrainingProvider } from "@/components/coach/members/directory/member-training-context"
-import {
-  feePlanEndRoute,
-  financialCloseoutMessage,
-} from "@/components/coach/members/directory/use-member-directory"
 
 const today = "2026-11-12"
 
@@ -304,31 +300,5 @@ describe("End schedule's confirm panel", () => {
     const shell = portal.formShells.find((props) => props.eyebrow === "End schedule")
     shell!.onConfirm()
     expect(onConfirm).toHaveBeenCalledWith(true)
-  })
-})
-
-describe("Archive's fee plan refusal", () => {
-  const refusal = {
-    code: "FINANCIAL_CLOSEOUT_REQUIRED" as const,
-    hasOpenFeePlan: true,
-    hasOutstandingBalance: false,
-    message: "",
-    ok: false as const,
-    outstandingPaise: 0,
-  }
-  const booked = (kind: "change" | "end", stopFees: boolean) => ({ effectiveOn: "2026-12-01", kind, stopFees })
-
-  it("points to the action the record actually offers", () => {
-    const message = (route: string) => financialCloseoutMessage(refusal as Parameters<typeof financialCloseoutMessage>[0], route)
-    expect(message(feePlanEndRoute(null, false)))
-      .toBe("Before archiving, end the player’s Fee plan with Stop fees on the Fees tab")
-    // Stop fees is hidden while a change is booked.
-    expect(message(feePlanEndRoute(booked("end", false), false)))
-      .toBe("Before archiving, cancel the booked change on the Training tab, then end the player’s Fee plan with Stop fees on the Fees tab")
-    expect(message(feePlanEndRoute(booked("end", true), false)))
-      .toBe("Before archiving, wait for the End training booked for 1 Dec 2026, which ends the player’s Fee plan")
-    // Stop fees is hidden while they still have a place: End training it is.
-    expect(message(feePlanEndRoute(null, true)))
-      .toBe("Before archiving, end the player’s Fee plan with End training on the Training tab (Stop fees after this month)")
   })
 })
