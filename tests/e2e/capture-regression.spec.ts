@@ -127,7 +127,7 @@ test.describe("authenticated responsive regression capture", () => {
           settleMs,
           Date.now() - clockStartedAt,
         )
-        await collector.flush()
+        await collector.waitForNetworkEvidence()
         collectorEvidence(evidence, collector)
 
         const violations = evidenceViolations(evidence)
@@ -154,7 +154,6 @@ test.describe("authenticated responsive regression capture", () => {
         }
       } finally {
         collector?.stop()
-        await collector?.flush()
         collectorEvidence(evidence, collector)
         const violations = evidenceViolations(evidence)
         if (thrown && !violations.length) {

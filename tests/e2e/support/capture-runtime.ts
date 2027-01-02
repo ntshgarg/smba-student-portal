@@ -74,12 +74,16 @@ export class PageEvidenceCollector {
   readonly network: NetworkEvidence[] = []
   readonly pageErrors: CaptureEvidence["pageErrors"] = []
   readonly requestFailures: NetworkEvidence[] = []
-  private pending: Promise<unknown>[] = []
+  private readonly activeRequests = new Set<Request>()
+  private readonly responses = new WeakMap<Request, NetworkEvidence>()
+  private onNetworkSettled?: () => void
 
   constructor(private readonly page: Page) {
     page.on("console", this.onConsole)
     page.on("pageerror", this.onPageError)
+    page.on("request", this.onRequest)
     page.on("requestfailed", this.onRequestFailed)
+    page.on("requestfinished", this.onRequestFinished)
     page.on("response", this.onResponse)
   }
 
@@ -105,6 +109,10 @@ export class PageEvidenceCollector {
     })
   }
 
+  private onRequest = (request: Request) => {
+    this.activeRequests.add(request)
+  }
+
   private onRequestFailed = (request: Request) => {
     const entry = {
       ...networkEntry(request),
@@ -112,40 +120,57 @@ export class PageEvidenceCollector {
     }
     this.requestFailures.push(entry)
     this.network.push(entry)
+    this.finishRequest(request)
   }
 
   private onResponse = (response: Response) => {
-    const request = response.request() as Request
+    const request = response.request()
+    const status = response.status()
     const entry: NetworkEvidence = {
       ...networkEntry(request),
-      status: response.status(),
+      status,
     }
+    this.responses.set(request, entry)
     this.network.push(entry)
-    if (response.status() >= 400) this.httpErrors.push(entry)
-    const finished = response.finished()
-      .then(() => {
-        const timing = request.timing()
-        if (timing.responseEnd >= 0) {
-          entry.durationMs = Math.round(timing.responseEnd * 10) / 10
-        }
-      })
-      .catch(() => undefined)
-    this.pending.push(finished)
+    if (status >= 400) this.httpErrors.push(entry)
   }
 
-  async flush() {
-    const pending = this.pending
-    this.pending = []
-    await Promise.race([
-      Promise.allSettled(pending),
-      new Promise<void>((resolve) => setTimeout(resolve, 750)),
-    ])
+  private onRequestFinished = (request: Request) => {
+    const entry = this.responses.get(request)
+    const { responseEnd } = request.timing()
+    if (entry && responseEnd >= 0) {
+      entry.durationMs = Math.round(responseEnd * 10) / 10
+    }
+    this.finishRequest(request)
+  }
+
+  private finishRequest(request: Request) {
+    this.activeRequests.delete(request)
+    if (this.activeRequests.size === 0) this.onNetworkSettled?.()
+  }
+
+  async waitForNetworkEvidence() {
+    if (this.activeRequests.size === 0) return
+
+    // Keep observing failures from in-flight requests up to the existing limit.
+    // A canceled response is already settled even when response.finished() never resolves.
+    await new Promise<void>((resolve) => {
+      const finish = () => {
+        clearTimeout(timeout)
+        this.onNetworkSettled = undefined
+        resolve()
+      }
+      const timeout = setTimeout(finish, 750)
+      this.onNetworkSettled = finish
+    })
   }
 
   stop() {
     this.page.off("console", this.onConsole)
     this.page.off("pageerror", this.onPageError)
+    this.page.off("request", this.onRequest)
     this.page.off("requestfailed", this.onRequestFailed)
+    this.page.off("requestfinished", this.onRequestFinished)
     this.page.off("response", this.onResponse)
   }
 }
