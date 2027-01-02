@@ -1230,6 +1230,7 @@ export function writeAccessibilityResults(
   outputDirectory: string,
   results: readonly AccessibilityResult[],
   fixtureClock: string | null,
+  regressions?: readonly string[],
 ) {
   mkdirSync(outputDirectory, { recursive: true })
   const jsonPath = path.join(outputDirectory, "results.sanitized.json")
@@ -1240,7 +1241,7 @@ export function writeAccessibilityResults(
     { mode: 0o600 },
   )
   writeFileSync(jsonPath, `${JSON.stringify(results, null, 2)}\n`, { mode: 0o600 })
-  writeFileSync(summaryPath, buildAccessibilitySummary(results), { mode: 0o600 })
+  writeFileSync(summaryPath, buildAccessibilitySummary(results, regressions), { mode: 0o600 })
   const advisories = countAccessibilityAdvisories(results)
   // The spec attaches this JSON only when the gate fails, so a passing run would
   // otherwise carry no trace of the advisories in its own output.

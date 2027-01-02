@@ -37,6 +37,12 @@ import {
   type AccessibilityViewport,
 } from "./support/accessibility-matrix"
 import {
+  expectedStressAuditCoverage,
+  stressAuditCoverageKey,
+  stressAuditShard,
+  stressShardForState,
+} from "./support/accessibility-shards"
+import {
   applyBrowserFontSizePreference,
   auditTextResizeLayout,
   textResizeResultId,
@@ -50,6 +56,11 @@ if (!accessibilityProfiles.includes(profileValue as AccessibilityProfile)) {
   throw new Error(`SMBA_ACCESSIBILITY_PROFILE must be one of: ${accessibilityProfiles.join(", ")}`)
 }
 const profile = profileValue as AccessibilityProfile
+const stateFilter = process.env.SMBA_ACCESSIBILITY_STATE?.trim()
+const stressShard = stressAuditShard(process.env.SMBA_ACCESSIBILITY_STRESS_SHARD)
+if (stressShard !== undefined && (profile !== "stress" || stateFilter)) {
+  throw new Error("SMBA_ACCESSIBILITY_STRESS_SHARD requires the stress profile without SMBA_ACCESSIBILITY_STATE.")
+}
 const fixtureClock = assertPinnedFixtureClock(profile, process.env.SMBA_ACCESSIBILITY_CLOCK)
 const databasePath = assertDisposableAccessibilityDatabase(process.env.SMBA_ACCESSIBILITY_DB)
 const baseURL = process.env.SMBA_ACCESSIBILITY_BASE_URL ?? "http://127.0.0.1:3000"
@@ -70,7 +81,6 @@ const outputRoot = path.resolve(
   process.env.SMBA_ACCESSIBILITY_OUTPUT_DIR ?? "output/accessibility",
   profile,
 )
-const stateFilter = process.env.SMBA_ACCESSIBILITY_STATE?.trim()
 const recoverySecret = requiredEnvironmentValue("BETTER_AUTH_SECRET")
 
 function recoveryDigest(label: string, value: string) {
@@ -79,10 +89,12 @@ function recoveryDigest(label: string, value: string) {
     .digest("hex")
 }
 
-function selectedStatesForProfile(selectedProfile: AccessibilityProfile) {
-  const states = statesForProfile(selectedProfile)
-  return stateFilter ? states.filter((state) => state.id === stateFilter) : states
+function selectedForAudit(state: AccessibilityState) {
+  return (!stateFilter || state.id === stateFilter)
+    && (stressShard === undefined || stressShardForState(state) === stressShard)
 }
+
+const selectedStates = statesForProfile(profile).filter(selectedForAudit)
 
 function executionFinding(error: unknown): AccessibilityFinding {
   return {
@@ -643,7 +655,7 @@ async function auditMatrixState(
 
 function selectedTextResizeStates(actor: AccessibilityActor) {
   return textResizeStatesForActor(actor).filter((state) => state.profile === profile
-    && (!stateFilter || state.id === stateFilter))
+    && selectedForAudit(state))
 }
 
 // The same walk auditMatrixState performs -- goto per viewport, route check,
@@ -1262,7 +1274,7 @@ test.describe("UI accessibility / WCAG 2.2 AA", () => {
     // 25-minute CI limit, so an unwired pair discovered at the end costs a whole
     // job to report what this loop can report in milliseconds.
     const unwired = new Map<string, string[]>()
-    for (const state of selectedStatesForProfile(profile)) {
+    for (const state of selectedStates) {
       const pair = `${state.profile}/${state.actor}`
       if (dispatchedSessionPairs.has(pair)) continue
       unwired.set(pair, [...(unwired.get(pair) ?? []), state.id])
@@ -1278,14 +1290,14 @@ test.describe("UI accessibility / WCAG 2.2 AA", () => {
         await scanContextStates({
           page: guestPage,
           results,
-          states: selectedStatesForProfile(profile).filter((state) => state.actor === "guest"),
+          states: selectedStates.filter((state) => state.actor === "guest"),
           testInfo,
         })
         await guestContext.close()
       }
 
       if ((profile === "admin" || profile === "stress")
-        && selectedStatesForProfile(profile).some((state) => state.actor === "platform-admin")) {
+        && selectedStates.some((state) => state.actor === "platform-admin")) {
         const setupContext = await newContext(browser)
         const setupPage = await setupContext.newPage()
         await loginWithPassword(setupPage, "SMBA-ADMIN-0001", adminPassword)
@@ -1308,7 +1320,7 @@ test.describe("UI accessibility / WCAG 2.2 AA", () => {
           secret,
           testInfo,
         })
-        const adminStates = selectedStatesForProfile(profile).filter((state) => state.actor === "platform-admin")
+        const adminStates = selectedStates.filter((state) => state.actor === "platform-admin")
         const recoveryQueue = profile === "stress"
           ? prepareAuthenticatorRecoveryQueue()
           : null
@@ -1344,7 +1356,7 @@ test.describe("UI accessibility / WCAG 2.2 AA", () => {
         await scanContextStates({
           page: guestPage,
           results,
-          states: selectedStatesForProfile(profile).filter((state) => state.actor === "guest"),
+          states: selectedStates.filter((state) => state.actor === "guest"),
           testInfo,
         })
         await guestContext.close()
@@ -1385,7 +1397,7 @@ test.describe("UI accessibility / WCAG 2.2 AA", () => {
         await scanContextStates({
           page: coach.page,
           results,
-          states: selectedStatesForProfile(profile).filter((state) => state.actor === "head-coach"),
+          states: selectedStates.filter((state) => state.actor === "head-coach"),
           testInfo,
         })
         await auditCleanActivationStates(browser, coach.page, results, testInfo)
@@ -1395,8 +1407,7 @@ test.describe("UI accessibility / WCAG 2.2 AA", () => {
       if (profile === "stress") {
         // Public surfaces that need published content have to be audited here:
         // the stress academy is the only fixture that has any.
-        const guestStates = selectedStatesForProfile(profile)
-          .filter((state) => state.actor === "guest")
+        const guestStates = selectedStates.filter((state) => state.actor === "guest")
         if (guestStates.length) {
           const guestContext = await newContext(browser)
           const guestPage = await guestContext.newPage()
@@ -1410,7 +1421,7 @@ test.describe("UI accessibility / WCAG 2.2 AA", () => {
         }
 
         for (const actor of ["head-coach", "junior-coach", "player"] as const) {
-          const actorStates = selectedStatesForProfile(profile).filter((state) => state.actor === actor)
+          const actorStates = selectedStates.filter((state) => state.actor === actor)
           if (!actorStates.length) continue
           const session = await authenticatedContext(browser, actor)
           await scanContextStates({
@@ -1429,13 +1440,15 @@ test.describe("UI accessibility / WCAG 2.2 AA", () => {
           })
           await session.context.close()
         }
-        await auditStressRecoveryStates(browser, results, testInfo)
+        if (stressShard !== 2) await auditStressRecoveryStates(browser, results, testInfo)
       }
     } finally {
-      const { jsonPath } = writeAccessibilityResults(outputRoot, results, fixtureClock)
+      // The required check evaluates the advisory baseline on both shards together.
+      const advisoryRegressions = stressShard === undefined ? accessibilityAdvisoryRegressions(results) : []
+      const { jsonPath } = writeAccessibilityResults(outputRoot, results, fixtureClock, advisoryRegressions)
       if (clockMismatch
         || formatAccessibilityFailures(results).length
-        || accessibilityAdvisoryRegressions(results).length) {
+        || advisoryRegressions.length) {
         await testInfo.attach(`${profile}-accessibility-results`, {
           contentType: "application/json",
           path: jsonPath,
@@ -1448,7 +1461,7 @@ test.describe("UI accessibility / WCAG 2.2 AA", () => {
     // throws, so an id absent here was never scanned at all rather than scanned and
     // failed, and the failures assertion below would not have reported it.
     const audited = new Set(results.map((result) => result.id))
-    const undispatched = selectedStatesForProfile(profile)
+    const undispatched = selectedStates
       .filter((state) => !audited.has(state.id))
       .map((state) => `${state.id} (${state.actor})`)
     expect(undispatched, `No context audited: ${undispatched.join(", ")}`).toEqual([])
@@ -1459,11 +1472,16 @@ test.describe("UI accessibility / WCAG 2.2 AA", () => {
     // actor whose sweep was never wired in fails here instead.
     const unresizedStates = textResizeStates
       .filter((state) => state.profile === profile
-        && (!stateFilter || state.id === stateFilter)
+        && selectedForAudit(state)
         && !audited.has(textResizeResultId(state.id)))
       .map((state) => `${state.id} (${state.actor})`)
     expect(unresizedStates, `No text-resize sweep audited: ${unresizedStates.join(", ")}`)
       .toEqual([])
+
+    if (profile === "stress" && !stateFilter) {
+      expect(results.map(stressAuditCoverageKey).sort(), "Each assigned stress state and viewport must run exactly once.")
+        .toEqual(expectedStressAuditCoverage(stressShard))
+    }
 
     const failures = formatAccessibilityFailures(results)
     expect(failures, failures.slice(0, 80).join("\n")).toEqual([])
@@ -1474,7 +1492,9 @@ test.describe("UI accessibility / WCAG 2.2 AA", () => {
     // Second assertion rather than one merged list: a ratchet breach is a count
     // that rose, not a defect at a state, and it needs the advisory JSON above
     // to triage rather than the finding's own evidence line.
-    const advisoryRegressions = accessibilityAdvisoryRegressions(results)
-    expect(advisoryRegressions, advisoryRegressions.join("\n")).toEqual([])
+    if (stressShard === undefined) {
+      const advisoryRegressions = accessibilityAdvisoryRegressions(results)
+      expect(advisoryRegressions, advisoryRegressions.join("\n")).toEqual([])
+    }
   })
 })

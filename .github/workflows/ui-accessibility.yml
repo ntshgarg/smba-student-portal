@@ -14,8 +14,12 @@ permissions:
   contents: read
 
 jobs:
-  accessibility:
-    name: UI accessibility / WCAG 2.2 AA
+  audits:
+    name: Accessibility runner ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -69,10 +73,12 @@ jobs:
 
       - name: Prepare disposable accessibility databases
         run: |
-          cp /tmp/smba-accessibility-sources/smba-accessibility-admin-source.db /tmp/smba-accessibility-admin.db
-          cp /tmp/smba-accessibility-sources/smba-accessibility-clean-source.db /tmp/smba-accessibility-clean.db
           cp /tmp/smba-accessibility-sources/smba-accessibility-stress-source.db /tmp/smba-accessibility-stress.db
           DB_FILE_NAME=/tmp/smba-accessibility-stress.db npm run db:provision:admin
+          if [[ "${{ matrix.shard }}" == 1 ]]; then
+            cp /tmp/smba-accessibility-sources/smba-accessibility-admin-source.db /tmp/smba-accessibility-admin.db
+            cp /tmp/smba-accessibility-sources/smba-accessibility-clean-source.db /tmp/smba-accessibility-clean.db
+          fi
 
       - name: Build production application
         env:
@@ -81,54 +87,6 @@ jobs:
 
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
-
-      - name: Audit admin-only academy
-        id: admin
-        continue-on-error: true
-        env:
-          BETTER_AUTH_SECURE_COOKIES: "false"
-          DB_FILE_NAME: /tmp/smba-accessibility-admin.db
-          SMBA_ACCESSIBILITY_BASE_URL: http://127.0.0.1:3110
-          SMBA_ACCESSIBILITY_DB: /tmp/smba-accessibility-admin.db
-          SMBA_ACCESSIBILITY_PROFILE: admin
-          SMBA_REQUIRE_COACH_TOTP: "true"
-        run: |
-          npx next start -p 3110 > /tmp/smba-accessibility-admin.log 2>&1 &
-          server_pid=$!
-          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
-          for attempt in {1..60}; do
-            if curl --fail --silent http://127.0.0.1:3110/api/health > /dev/null; then
-              npm run regression:accessibility
-              exit $?
-            fi
-            sleep 1
-          done
-          npx tsx scripts/regression/sanitize-server-log.ts /tmp/smba-accessibility-admin.log output/failure-evidence/accessibility/admin-server.sanitized.txt
-          exit 1
-
-      - name: Audit clean activation academy
-        id: clean
-        continue-on-error: true
-        env:
-          BETTER_AUTH_SECURE_COOKIES: "false"
-          DB_FILE_NAME: /tmp/smba-accessibility-clean.db
-          SMBA_ACCESSIBILITY_BASE_URL: http://127.0.0.1:3111
-          SMBA_ACCESSIBILITY_DB: /tmp/smba-accessibility-clean.db
-          SMBA_ACCESSIBILITY_PROFILE: clean
-          SMBA_REQUIRE_COACH_TOTP: "true"
-        run: |
-          npx next start -p 3111 > /tmp/smba-accessibility-clean.log 2>&1 &
-          server_pid=$!
-          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
-          for attempt in {1..60}; do
-            if curl --fail --silent http://127.0.0.1:3111/api/health > /dev/null; then
-              npm run regression:accessibility
-              exit $?
-            fi
-            sleep 1
-          done
-          npx tsx scripts/regression/sanitize-server-log.ts /tmp/smba-accessibility-clean.log output/failure-evidence/accessibility/clean-server.sanitized.txt
-          exit 1
 
       # Only this profile carries a fixture whose dates are frozen: the stress
       # academy is built against FIXTURE_ANCHOR_DATE, while the admin and clean
@@ -161,6 +119,7 @@ jobs:
           SMBA_ACCESSIBILITY_CLOCK: "2026-08-17T09:30:00+05:30"
           SMBA_ACCESSIBILITY_DB: /tmp/smba-accessibility-stress.db
           SMBA_ACCESSIBILITY_PROFILE: stress
+          SMBA_ACCESSIBILITY_STRESS_SHARD: ${{ matrix.shard }}
           SMBA_REQUIRE_COACH_TOTP: "false"
         run: |
           npx next start -p 3112 > /tmp/smba-accessibility-stress.log 2>&1 &
@@ -176,30 +135,61 @@ jobs:
           npx tsx scripts/regression/sanitize-server-log.ts /tmp/smba-accessibility-stress.log output/failure-evidence/accessibility/stress-server.sanitized.txt
           exit 1
 
-      # capture-regression.spec.ts is 189 lines and 48 cases that no workflow has
-      # ever invoked: `regression:capture` exists in package.json and nothing calls
-      # it. It is not a screenshot-diff suite -- `evidenceViolations` fails a case
-      # on horizontal document overflow, an uncaught page error, a console error, a
-      # failed request, an HTTP error response or an incomplete image, and
-      # `SMBA_CAPTURE_STRICT` already defaults to true. So it has been a working
-      # gate with nothing pulling the lever.
-      #
-      # It runs here rather than in its own workflow because it needs exactly what
-      # this job has already paid for: a production build and a served stress
-      # fixture. A separate port keeps it off the audit server above, whose own
-      # step has already exited by this point.
-      #
-      # Deliberately the harness default viewport set, not SMBA_CAPTURE_VIEWPORT_SET=responsive.
-      # `viewportsForCapture` (capture-matrix.ts:589-595) returns `responsiveViewports`
-      # for *every* definition once that variable is set, ignoring what each capture
-      # is written for -- so the six `public-home-*` captures, whose action opens the
-      # mobile navigation, get run at 1440x900 where no mobile navigation exists and
-      # time out waiting for it. That is a property of the harness rather than of this
-      # step, and `regression:capture:responsive` carries it too; fixing it means
-      # per-definition viewport handling, which is a change to the matrix and not to
-      # the wiring.
+      - name: Audit admin-only academy
+        id: admin
+        if: matrix.shard == 1
+        continue-on-error: true
+        env:
+          BETTER_AUTH_SECURE_COOKIES: "false"
+          DB_FILE_NAME: /tmp/smba-accessibility-admin.db
+          SMBA_ACCESSIBILITY_BASE_URL: http://127.0.0.1:3110
+          SMBA_ACCESSIBILITY_DB: /tmp/smba-accessibility-admin.db
+          SMBA_ACCESSIBILITY_PROFILE: admin
+          SMBA_REQUIRE_COACH_TOTP: "true"
+        run: |
+          npx next start -p 3110 > /tmp/smba-accessibility-admin.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..60}; do
+            if curl --fail --silent http://127.0.0.1:3110/api/health > /dev/null; then
+              npm run regression:accessibility
+              exit $?
+            fi
+            sleep 1
+          done
+          npx tsx scripts/regression/sanitize-server-log.ts /tmp/smba-accessibility-admin.log output/failure-evidence/accessibility/admin-server.sanitized.txt
+          exit 1
+
+      - name: Audit clean activation academy
+        id: clean
+        if: matrix.shard == 1
+        continue-on-error: true
+        env:
+          BETTER_AUTH_SECURE_COOKIES: "false"
+          DB_FILE_NAME: /tmp/smba-accessibility-clean.db
+          SMBA_ACCESSIBILITY_BASE_URL: http://127.0.0.1:3111
+          SMBA_ACCESSIBILITY_DB: /tmp/smba-accessibility-clean.db
+          SMBA_ACCESSIBILITY_PROFILE: clean
+          SMBA_REQUIRE_COACH_TOTP: "true"
+        run: |
+          npx next start -p 3111 > /tmp/smba-accessibility-clean.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..60}; do
+            if curl --fail --silent http://127.0.0.1:3111/api/health > /dev/null; then
+              npm run regression:accessibility
+              exit $?
+            fi
+            sleep 1
+          done
+          npx tsx scripts/regression/sanitize-server-log.ts /tmp/smba-accessibility-clean.log output/failure-evidence/accessibility/clean-server.sanitized.txt
+          exit 1
+
+      # The stress audit on this runner completes the coach's PIN setup.
+      # Capture uses that database and the harness's per-case viewport defaults.
       - name: Capture responsive regression evidence
         id: capture
+        if: matrix.shard == 2
         continue-on-error: true
         env:
           BETTER_AUTH_SECURE_COOKIES: "false"
@@ -221,59 +211,132 @@ jobs:
           npx tsx scripts/regression/sanitize-server-log.ts /tmp/smba-capture.log output/failure-evidence/accessibility/capture-server.sanitized.txt
           exit 1
 
-      - name: Write accessibility job summary
-        id: summary
-        if: always()
-        continue-on-error: true
-        run: npx tsx scripts/regression/summarize-accessibility.ts --output "$GITHUB_STEP_SUMMARY"
-
       - name: Confirm immutable accessibility sources remain unchanged
         id: fixtures
         if: always()
-        continue-on-error: true
         run: sha256sum --check /tmp/smba-accessibility-sources.sha256
 
-      - name: Show server logs after a failure
-        if: always() && (steps.admin.outcome == 'failure' || steps.clean.outcome == 'failure' || steps.stress.outcome == 'failure' || steps.capture.outcome == 'failure')
-        run: |
-          npx tsx scripts/regression/sanitize-server-log.ts /tmp/smba-accessibility-admin.log output/failure-evidence/accessibility/admin-server.sanitized.txt
-          npx tsx scripts/regression/sanitize-server-log.ts /tmp/smba-accessibility-clean.log output/failure-evidence/accessibility/clean-server.sanitized.txt
-          npx tsx scripts/regression/sanitize-server-log.ts /tmp/smba-accessibility-stress.log output/failure-evidence/accessibility/stress-server.sanitized.txt
-
-      - name: Upload failure evidence
-        if: always() && (steps.admin.outcome == 'failure' || steps.clean.outcome == 'failure' || steps.stress.outcome == 'failure' || steps.capture.outcome == 'failure' || steps.summary.outcome == 'failure')
+      - name: Upload accessibility results
+        if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ui-accessibility-failure-${{ github.run_id }}-${{ github.run_attempt }}
-          # Every file writeAccessibilityResults produces, not only the counts.
-          # update-accessibility-advisory-baseline.ts refuses to record a profile
-          # whose fixture-clock.sanitized.json is missing -- it will not invent the
-          # day a set of results was rendered at -- so an artifact carrying the
-          # results without the clock is an artifact nobody can record from, and the
-          # only remedy left is a local fixture build, `npm run build` and Playwright
-          # run. The clock file is what makes this the recovery path for the
-          # re-record the pin asks for on merge:
-          #   npx tsx scripts/regression/update-accessibility-advisory-baseline.ts
-          #     --root <extracted>/accessibility
-          # The `--root` is needed because upload-artifact roots the archive at the
-          # deepest common ancestor of everything it matched, and the sanitized
-          # server logs written above put that at `output/`.
+          # A failed-jobs rerun keeps the successful shard's results from the same run.
+          name: ui-accessibility-results-${{ github.run_id }}-${{ matrix.shard }}
+          overwrite: true
+          path: |
+            output/accessibility/*/results.sanitized.json
+            output/accessibility/*/summary.sanitized.txt
+            output/accessibility/*/fixture-clock.sanitized.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Enforce runner outcomes
+        if: always()
+        run: |
+          test "${{ steps.stress.outcome }}" = success
+          test "${{ steps.fixtures.outcome }}" = success
+          if [[ "${{ matrix.shard }}" == 1 ]]; then
+            test "${{ steps.admin.outcome }}" = success
+            test "${{ steps.clean.outcome }}" = success
+          else
+            test "${{ steps.capture.outcome }}" = success
+          fi
+
+      - name: Show server logs after a failure
+        if: failure()
+        run: |
+          for profile in admin clean stress; do
+            log="/tmp/smba-accessibility-$profile.log"
+            if [[ -f "$log" ]]; then
+              npx tsx scripts/regression/sanitize-server-log.ts "$log" "output/failure-evidence/accessibility/$profile-server.sanitized.txt"
+            fi
+          done
+          if [[ -f /tmp/smba-capture.log ]]; then
+            npx tsx scripts/regression/sanitize-server-log.ts /tmp/smba-capture.log output/failure-evidence/accessibility/capture-server.sanitized.txt
+          fi
+
+      - name: Upload runner failure evidence
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ui-accessibility-runner-failure-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
           path: |
             output/failure-evidence/**/*.masked.png
             output/failure-evidence/**/*.sanitized.json
             output/failure-evidence/**/*.sanitized.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+  accessibility:
+    name: UI accessibility / WCAG 2.2 AA
+    needs: audits
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Use Node.js 22
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          cache: npm
+          node-version: 22
+
+      - name: Install reporting dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Download runner 1 results
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ui-accessibility-results-${{ github.run_id }}-1
+          path: output/shards/one
+
+      - name: Download runner 2 results
+        if: ${{ !cancelled() }}
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ui-accessibility-results-${{ github.run_id }}-2
+          path: output/shards/two
+
+      - name: Combine accessibility results
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p output/accessibility
+          for profile in admin clean; do
+            if [[ -d "output/shards/one/$profile" ]]; then
+              cp -r "output/shards/one/$profile" output/accessibility/
+            fi
+          done
+          npx tsx scripts/regression/merge-accessibility-stress.ts \
+            --shard-one output/shards/one/stress \
+            --shard-two output/shards/two/stress \
+            --output output/accessibility/stress
+
+      - name: Write accessibility job summary
+        if: ${{ !cancelled() }}
+        run: npx tsx scripts/regression/summarize-accessibility.ts --output "$GITHUB_STEP_SUMMARY"
+
+      - name: Enforce accessibility outcomes
+        if: always()
+        run: test "${{ needs.audits.result }}" = success
+
+      - name: Save failure summary
+        if: failure()
+        run: |
+          mkdir -p output/failure-evidence/accessibility
+          printf 'Accessibility runners: %s\n' "${{ needs.audits.result }}" > output/failure-evidence/accessibility/gate.sanitized.txt
+
+      - name: Upload failure evidence
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ui-accessibility-failure-${{ github.run_id }}-${{ github.run_attempt }}
+          # These paths preserve the merged recording under <extracted>/accessibility.
+          path: |
+            output/failure-evidence/accessibility/gate.sanitized.txt
             output/accessibility/**/results.sanitized.json
             output/accessibility/**/summary.sanitized.txt
             output/accessibility/**/fixture-clock.sanitized.json
           if-no-files-found: warn
           retention-days: 14
-
-      - name: Enforce accessibility outcomes
-        if: always()
-        run: |
-          test "${{ steps.admin.outcome }}" = success
-          test "${{ steps.clean.outcome }}" = success
-          test "${{ steps.stress.outcome }}" = success
-          test "${{ steps.capture.outcome }}" = success
-          test "${{ steps.summary.outcome }}" = success
-          test "${{ steps.fixtures.outcome }}" = success
