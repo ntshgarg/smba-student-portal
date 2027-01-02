@@ -285,7 +285,7 @@ describe("accessibility database guard", () => {
   it("rejects relative and non-temporary database paths", () => {
     expect(() => assertDisposableAccessibilityDatabase(".data/academy-clean.db"))
       .toThrow("must be an absolute path")
-    expect(() => assertDisposableAccessibilityDatabase(path.resolve("package.json")))
+    expect(() => assertDisposableAccessibilityDatabase(path.parse(os.tmpdir()).root))
       .toThrow("system temporary directory")
   })
 })
@@ -539,10 +539,8 @@ describe("the CI artifact the re-record is supposed to come from", () => {
   }
 
   it("carries every file a recording reads, not only the counts", () => {
-    // The state the stress step leaves behind when it fails on a clock mismatch:
-    // the matrix ran to completion, so writeAccessibilityResults produced its
-    // files, and "Show server logs after a failure" wrote a sanitized log
-    // because a profile step failed.
+    // When the completed stress results exceed an advisory limit, the gate
+    // retains the merged results with its sanitized failure status.
     const workspace = mkdtempSync(path.join(realpathSync(os.tmpdir()), "smba-a11y-artifact-"))
     temporaryDirectories.push(workspace)
     const outputRoot = path.join(workspace, "output")
@@ -553,7 +551,7 @@ describe("the CI artifact the re-record is supposed to come from", () => {
     )
     const logDirectory = path.join(outputRoot, "failure-evidence", "accessibility")
     mkdirSync(logDirectory, { recursive: true })
-    writeFileSync(path.join(logDirectory, "stress-server.sanitized.txt"), "ready\n")
+    writeFileSync(path.join(logDirectory, "gate.sanitized.txt"), "Accessibility runners: success\n")
 
     const patterns = uploadPatterns()
     const uploaded = filesUnder(outputRoot)
@@ -561,7 +559,7 @@ describe("the CI artifact the re-record is supposed to come from", () => {
       .filter((relative) => patterns.some((pattern) => matchesUploadPattern(pattern, relative)))
 
     // upload-artifact roots the archive at the deepest common ancestor of
-    // everything it matched, which the sanitized server log puts at `output/`.
+    // everything it matched, which the sanitized gate status puts at `output/`.
     const artifact = path.join(workspace, "extracted")
     for (const relative of uploaded) {
       const inside = path.relative("output", relative)

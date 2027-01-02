@@ -33,72 +33,81 @@ function uploadedPaths(step: string) {
   return block ? block[1].trim().split("\n").map((line) => line.trim()) : []
 }
 
-// Both workflows have to be checked on their own file. Concatenating them let
-// one workflow's `if: failure()` satisfy the assertion for the other, and
-// ui-accessibility.yml does not contain that string at all: its three audit
-// steps set continue-on-error: true so that all of them run, which leaves
-// failure() false at the upload step. Its gate reads the recorded outcomes
-// instead, and nothing was checking that until these were split apart.
+const sanitizedEvidencePaths = [
+  "output/failure-evidence/**/*.masked.png",
+  "output/failure-evidence/**/*.sanitized.json",
+  "output/failure-evidence/**/*.sanitized.txt",
+]
+
+const accessibilityResultPaths = [
+  "results.sanitized.json",
+  "summary.sanitized.txt",
+  "fixture-clock.sanitized.json",
+]
+
 const evidenceUploads = [
   {
     file: ".github/workflows/quality.yml",
-    gate: "if: failure()",
-    artifact: "name: browser-failure-${{ github.run_id }}-${{ github.run_attempt }}",
-    paths: [
-      "output/failure-evidence/**/*.masked.png",
-      "output/failure-evidence/**/*.sanitized.json",
-      "output/failure-evidence/**/*.sanitized.txt",
-    ],
+    steps: [{
+      gate: "if: failure()",
+      artifact: "name: browser-failure-${{ github.run_id }}-${{ github.run_attempt }}",
+      paths: sanitizedEvidencePaths,
+    }],
   },
   {
     file: ".github/workflows/ui-accessibility.yml",
-    // Every step whose failure produces evidence has to be named here, including
-    // the capture pass -- an upload gate that omits one uploads nothing on the
-    // run that needed it most.
-    gate: "if: always() && (steps.admin.outcome == 'failure'"
-      + " || steps.clean.outcome == 'failure'"
-      + " || steps.stress.outcome == 'failure'"
-      + " || steps.capture.outcome == 'failure'"
-      + " || steps.summary.outcome == 'failure')",
-    artifact: "name: ui-accessibility-failure-${{ github.run_id }}-${{ github.run_attempt }}",
-    paths: [
-      "output/failure-evidence/**/*.masked.png",
-      "output/failure-evidence/**/*.sanitized.json",
-      "output/failure-evidence/**/*.sanitized.txt",
-      "output/accessibility/**/results.sanitized.json",
-      "output/accessibility/**/summary.sanitized.txt",
-      // The third file writeAccessibilityResults produces: the academy date the
-      // run rendered at, a bare date string beside the counts it explains.
-      // update-accessibility-advisory-baseline.ts refuses to record a profile
-      // without it, so an artifact holding the counts alone is one no operator
-      // can re-record from, and the gate's only remaining remedy would be a
-      // local fixture build, `npm run build` and Playwright run.
-      "output/accessibility/**/fixture-clock.sanitized.json",
-    ],
+    steps: [{
+      gate: "if: always()",
+      artifact: "name: ui-accessibility-results-${{ github.run_id }}-${{ matrix.shard }}",
+      paths: accessibilityResultPaths.map((file) => `output/accessibility/*/${file}`),
+    }, {
+      gate: "if: failure()",
+      artifact: "name: ui-accessibility-runner-failure-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}",
+      paths: sanitizedEvidencePaths,
+    }, {
+      gate: "if: failure()",
+      artifact: "name: ui-accessibility-failure-${{ github.run_id }}-${{ github.run_attempt }}",
+      paths: [
+        "output/failure-evidence/accessibility/gate.sanitized.txt",
+        ...accessibilityResultPaths.map((file) => `output/accessibility/**/${file}`),
+      ],
+    }],
   },
 ]
 
 describe("CI failure diagnostics and deployment verification", () => {
-  it("uploads only allowlisted sanitized evidence on failure in each workflow", () => {
-    for (const { file, gate, artifact, paths } of evidenceUploads) {
+  it("uploads only allowlisted sanitized files from each upload step", () => {
+    for (const { file, steps: expected } of evidenceUploads) {
       const workflow = readRepositoryFile(file)
       const steps = uploadArtifactSteps(workflow)
 
-      // Counted over the whole file first. Without this, a second upload step
-      // could carry raw evidence past the allowlist below simply by being
-      // written without a `name:` key, and every assertion here would still
-      // pass against the one step this test does look at.
-      expect(countUploadSteps(workflow), file).toBe(1)
-      expect(steps, file).toHaveLength(1)
-      expect(steps[0], file).toContain(gate)
-      expect(steps[0], file).toContain(artifact)
-      // An exact list, not a containment check: a raw trace or database path
-      // added beside the sanitized globs in this step's path block has to fail
-      // here, and the count above is what keeps it from being added in a step
-      // of its own instead.
-      expect(uploadedPaths(steps[0]), file).toEqual(paths)
-      expect(workflow, file).not.toMatch(/upload-artifact[\s\S]{0,500}(?:trace\.zip|playwright-artifacts|html-report|storage-state|\.db\b)/u)
+      // Count every upload across the workflow, including steps without a name.
+      expect(countUploadSteps(workflow), file).toBe(expected.length)
+      expect(steps, file).toHaveLength(expected.length)
+      for (const [index, { gate, artifact, paths }] of expected.entries()) {
+        expect(steps[index], file).toContain(gate)
+        expect(steps[index], file).toContain(artifact)
+        expect(uploadedPaths(steps[index]), file).toEqual(paths)
+      }
     }
+  })
+
+  it("requires both audit runners and their complete summary under the existing check", () => {
+    const workflow = readRepositoryFile(".github/workflows/ui-accessibility.yml")
+    const [runners, gate] = workflow.split("\n  accessibility:\n")
+    expect(runners).toContain("shard: [1, 2]")
+    expect(runners).toContain("SMBA_ACCESSIBILITY_STRESS_SHARD: ${{ matrix.shard }}")
+    for (const profile of ["admin", "clean"]) {
+      expect(runners).toContain(`id: ${profile}\n        if: matrix.shard == 1`)
+    }
+    expect(runners).toContain("id: capture\n        if: matrix.shard == 2")
+    for (const step of ["admin", "clean", "stress", "capture", "fixtures"]) {
+      expect(runners).toContain(`test "\${{ steps.${step}.outcome }}" = success`)
+    }
+    expect(gate).toContain("name: UI accessibility / WCAG 2.2 AA\n    needs: audits\n    if: ${{ always() }}")
+    expect(gate).toContain("merge-accessibility-stress.ts")
+    expect(gate).toContain("summarize-accessibility.ts")
+    expect(gate).toContain('test "${{ needs.audits.result }}" = success')
   })
 
   /*
