@@ -100,7 +100,12 @@ describe("CI failure diagnostics and deployment verification", () => {
     for (const profile of ["admin", "clean"]) {
       expect(runners).toContain(`id: ${profile}\n        if: matrix.shard == 1`)
     }
-    expect(runners).toContain("id: capture\n        if: matrix.shard == 2")
+    // Capture signs in as the same coach after the stress audit sets the PIN.
+    const [stress, capture] = runners.split("      - name: Capture responsive regression evidence\n")
+    expect(stress).toContain("id: stress")
+    expect(stress).toContain("DB_FILE_NAME: /tmp/smba-accessibility-stress.db")
+    expect(capture).toContain("id: capture\n        if: matrix.shard == 2")
+    expect(capture).toContain("DB_FILE_NAME: /tmp/smba-accessibility-stress.db")
     for (const step of ["admin", "clean", "stress", "capture", "fixtures"]) {
       expect(runners).toContain(`test "\${{ steps.${step}.outcome }}" = success`)
     }

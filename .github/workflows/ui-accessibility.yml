@@ -78,8 +78,6 @@ jobs:
           if [[ "${{ matrix.shard }}" == 1 ]]; then
             cp /tmp/smba-accessibility-sources/smba-accessibility-admin-source.db /tmp/smba-accessibility-admin.db
             cp /tmp/smba-accessibility-sources/smba-accessibility-clean-source.db /tmp/smba-accessibility-clean.db
-          else
-            cp /tmp/smba-accessibility-stress.db /tmp/smba-accessibility-capture.db
           fi
 
       - name: Build production application
@@ -187,15 +185,15 @@ jobs:
           npx tsx scripts/regression/sanitize-server-log.ts /tmp/smba-accessibility-clean.log output/failure-evidence/accessibility/clean-server.sanitized.txt
           exit 1
 
-      # Use the harness's per-case viewport defaults. The responsive override
-      # would open mobile-only controls in desktop viewports.
+      # The stress audit on this runner completes the coach's PIN setup.
+      # Capture uses that database and the harness's per-case viewport defaults.
       - name: Capture responsive regression evidence
         id: capture
         if: matrix.shard == 2
         continue-on-error: true
         env:
           BETTER_AUTH_SECURE_COOKIES: "false"
-          DB_FILE_NAME: /tmp/smba-accessibility-capture.db
+          DB_FILE_NAME: /tmp/smba-accessibility-stress.db
           SMBA_CAPTURE_BASE_URL: http://127.0.0.1:3113
           SMBA_CAPTURE_OUTPUT_DIR: output/runtime-regression/capture
           SMBA_REQUIRE_COACH_TOTP: "false"
