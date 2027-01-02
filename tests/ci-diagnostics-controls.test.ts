@@ -166,6 +166,18 @@ describe("CI failure diagnostics and deployment verification", () => {
     expect(sanitizer).not.toContain("tests/")
   })
 
+  it("excludes regression scripts that import test support from Vercel builds", () => {
+    const directory = "scripts/regression"
+    const vercelIgnore = readRepositoryFile(".vercelignore").split("\n")
+    for (const entry of readdirSync(path.join(repositoryRoot, directory))) {
+      if (!entry.endsWith(".ts")) continue
+      const file = `${directory}/${entry}`
+      if (readRepositoryFile(file).includes('from "../../tests/')) {
+        expect(vercelIgnore, file).toContain(file)
+      }
+    }
+  })
+
   it("smokes only the canonical origin after a trusted deployment", () => {
     const alerts = readRepositoryFile(".github/workflows/production-alerts.yml")
     const health = readRepositoryFile(".github/workflows/production-health.yml")
