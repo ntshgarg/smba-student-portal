@@ -288,25 +288,31 @@ jobs:
       - name: Install reporting dependencies
         run: npm ci --ignore-scripts
 
-      - name: Download runner results
+      - name: Download runner 1 results
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: ui-accessibility-results-${{ github.run_id }}-*
-          path: output/shards
+          name: ui-accessibility-results-${{ github.run_id }}-1
+          path: output/shards/one
+
+      - name: Download runner 2 results
+        if: ${{ !cancelled() }}
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ui-accessibility-results-${{ github.run_id }}-2
+          path: output/shards/two
 
       - name: Combine accessibility results
+        if: ${{ !cancelled() }}
         run: |
-          runner_one="output/shards/ui-accessibility-results-${{ github.run_id }}-1"
-          runner_two="output/shards/ui-accessibility-results-${{ github.run_id }}-2"
           mkdir -p output/accessibility
           for profile in admin clean; do
-            if [[ -d "$runner_one/$profile" ]]; then
-              cp -r "$runner_one/$profile" output/accessibility/
+            if [[ -d "output/shards/one/$profile" ]]; then
+              cp -r "output/shards/one/$profile" output/accessibility/
             fi
           done
           npx tsx scripts/regression/merge-accessibility-stress.ts \
-            --shard-one "$runner_one/stress" \
-            --shard-two "$runner_two/stress" \
+            --shard-one output/shards/one/stress \
+            --shard-two output/shards/two/stress \
             --output output/accessibility/stress
 
       - name: Write accessibility job summary
