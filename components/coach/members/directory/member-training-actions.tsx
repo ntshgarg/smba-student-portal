@@ -26,12 +26,14 @@ import { InlineNotice, type ActionFeedback } from "@/components/inline-notice"
 import { useUnsavedWorkGuard } from "@/components/unsaved-work-guard"
 import type { OperationalActionResult } from "@/lib/actions/operational-result"
 import { describeSaveFailure, signInInNewTab } from "@/lib/client/network-failure"
+import { useWorkflowMachine } from "@/lib/client/use-workflow-machine"
 import type { PlayerMemberRecord } from "@/lib/coach/types"
 import type { MemberFeeSummary, MemberScheduledChange } from "@/lib/training/member-summaries"
 import { defaultMonthlyFeePaise } from "@/lib/finance/config"
 import { formatDateKey, formatInr, formatSessionLabel, parseRupeesToPaise } from "@/lib/format"
 import { formatTermDate } from "@/lib/sessions/term"
 import type { TrainingBatch, TrainingProgramme, TrainingSessionSeries } from "@/lib/sessions/types"
+import { createAsyncLoadMachine } from "@/lib/state-machines/workflows"
 import {
   academyBatchesFor,
   academyPlanAssignmentLimit,
@@ -545,6 +547,14 @@ type Submit = <T>(
   success: (data: T) => string,
 ) => Promise<void>
 
+type TrainingMarkPreview = { choice: string; occurrenceDate: string }
+
+const trainingMarksLoadMachine = createAsyncLoadMachine<TrainingMarkPreview[], true>({
+  id: "ui.training_marks_preview",
+  name: "Training Attendance Marks Preview",
+  description: "Mutually exclusive loading/ready/failed state for previewing cleared attendance marks on a schedule change.",
+})
+
 function TrainingForm({
   busy,
   currentSeriesIds,
@@ -605,26 +615,30 @@ function TrainingForm({
   const [weekdays, setWeekdays] = useState<number[]>(editing ? scheduled?.weekdays ?? [] : [])
   const [feeText, setFeeText] = useState("")
   const [feeTouched, setFeeTouched] = useState(false)
-  const [marks, setMarks] = useState<Array<{ choice: string; occurrenceDate: string }> | null>(null)
-  const [marksFailed, setMarksFailed] = useState(false)
+  const [marksLoad, sendMarksLoad] = useWorkflowMachine(trainingMarksLoadMachine, {
+    kind: "loading",
+  })
 
   useEffect(() => {
     if (when !== "this" || !date) return
     let live = true
+    sendMarksLoad({ type: "START" })
     void previewScheduleChangeAction({ playerId: player.member.id, startsOn: date }).then((preview) => {
-      if (live) setMarks(preview.marks)
+      if (live) sendMarksLoad({ type: "RESOLVE", data: preview.marks })
     }).catch(() => {
-      if (live) setMarksFailed(true)
+      if (live) sendMarksLoad({ type: "FAIL", error: true })
     })
     return () => {
       live = false
     }
-  }, [date, player.member.id, when])
+  }, [date, player.member.id, sendMarksLoad, when])
+
+  const marks = marksLoad.kind === "ready" ? marksLoad.data : null
+  const marksFailed = marksLoad.kind === "failed"
 
   function chooseWhen(next: "next" | "this") {
     if (next === "this" && when !== "this") {
-      setMarks(null)
-      setMarksFailed(false)
+      sendMarksLoad({ type: "START" })
     }
     setWhen(next)
     if (next === "this" && thisMonthPaid) {
@@ -771,8 +785,7 @@ function TrainingForm({
               max={today}
               value={date}
               onChange={(event) => {
-                setMarks(null)
-                setMarksFailed(false)
+                sendMarksLoad({ type: "START" })
                 setDate(event.target.value)
               }}
             />

@@ -10,6 +10,12 @@ import {
   useRef,
 } from "react"
 
+import {
+  unsavedWorkBoundaryMachine,
+  type UnsavedWorkBoundaryEvent,
+  type UnsavedWorkBoundaryState,
+} from "@/lib/state-machines/workflows"
+
 const DEFAULT_WARNING = "You have unsaved changes. Leave without saving?"
 const HISTORY_BOUNDARY_KEY = "__smbaUnsavedWorkBoundary"
 
@@ -75,11 +81,9 @@ function isSameDocumentAnchor(link: HTMLAnchorElement) {
 
 export function UnsavedWorkProvider({ children }: { children: React.ReactNode }) {
   const dirtySurfaces = useRef(new Map<string, DirtySurface>())
-  const allowNavigation = useRef(false)
+  const boundaryState = useRef<UnsavedWorkBoundaryState>({ kind: "idle" })
   const allowanceTimer = useRef<number | null>(null)
-  const historyBoundaryActive = useRef(false)
   const historyBoundaryReleaseTimer = useRef<number | null>(null)
-  const ignoreNextPopState = useRef(false)
   const committedNavigation = useRef<ReturnType<
     typeof createCommittedNavigationCoordinator
   > | null>(null)
@@ -87,6 +91,17 @@ export function UnsavedWorkProvider({ children }: { children: React.ReactNode })
     scheduleCommittedNavigation,
   )
   const historyBoundaryToken = useId()
+
+  const transitionBoundary = useCallback((event: UnsavedWorkBoundaryEvent) => {
+    boundaryState.current = unsavedWorkBoundaryMachine.transition(boundaryState.current, event)
+    return boundaryState.current
+  }, [])
+
+  const isAllowingNavigation = () => boundaryState.current.kind === "allowing_navigation"
+  const hasActiveBoundary = () => (
+    boundaryState.current.kind === "armed"
+    || (boundaryState.current.kind === "allowing_navigation" && boundaryState.current.boundaryPresent)
+  )
 
   const dirtyMessage = useCallback((override?: string) => {
     const onlySurface = dirtySurfaces.current.size === 1
@@ -100,7 +115,11 @@ export function UnsavedWorkProvider({ children }: { children: React.ReactNode })
       window.clearTimeout(historyBoundaryReleaseTimer.current)
       historyBoundaryReleaseTimer.current = null
     }
-    if (historyBoundaryActive.current || allowNavigation.current) return
+    if (boundaryState.current.kind === "releasing_after_clean") {
+      transitionBoundary({ type: "DIRTY_BECAME_ACTIVE" })
+      return
+    }
+    if (hasActiveBoundary() || isAllowingNavigation()) return
     const currentState = window.history.state && typeof window.history.state === "object"
       ? window.history.state as Record<string, unknown>
       : {}
@@ -109,15 +128,15 @@ export function UnsavedWorkProvider({ children }: { children: React.ReactNode })
       "",
       window.location.href,
     )
-    historyBoundaryActive.current = true
-  }, [historyBoundaryToken])
+    transitionBoundary({ type: "ARM_BOUNDARY" })
+  }, [historyBoundaryToken, transitionBoundary])
 
-  const grantOneNavigation = useCallback(() => {
-    allowNavigation.current = true
+  const grantOneNavigation = useCallback((keepBoundary = true) => {
+    transitionBoundary({ type: "ALLOW_NAVIGATION", keepBoundary })
     if (allowanceTimer.current !== null) window.clearTimeout(allowanceTimer.current)
     allowanceTimer.current = window.setTimeout(() => {
-      allowNavigation.current = false
       allowanceTimer.current = null
+      transitionBoundary({ type: "ALLOWANCE_EXPIRED" })
       // The allowance suppresses boundary creation while it lasts, so a surface
       // that became dirty inside the window got no boundary and nothing else
       // would ever give it one. The boundary follows from a surface being dirty,
@@ -125,12 +144,12 @@ export function UnsavedWorkProvider({ children }: { children: React.ReactNode })
       // moment the suppression lifts.
       if (dirtySurfaces.current.size) ensureHistoryBoundary()
     }, 1_000)
-  }, [ensureHistoryBoundary])
+  }, [ensureHistoryBoundary, transitionBoundary])
 
   const confirmNavigation = useCallback((message?: string) => {
-    if (!dirtySurfaces.current.size || allowNavigation.current) return true
+    if (!dirtySurfaces.current.size || isAllowingNavigation()) return true
     const confirmed = window.confirm(dirtyMessage(message))
-    if (confirmed) grantOneNavigation()
+    if (confirmed) grantOneNavigation(true)
     return confirmed
   }, [dirtyMessage, grantOneNavigation])
 
@@ -141,18 +160,23 @@ export function UnsavedWorkProvider({ children }: { children: React.ReactNode })
   }, [])
 
   const releaseHistoryBoundary = useCallback(() => {
-    if (!historyBoundaryActive.current || historyBoundaryReleaseTimer.current !== null) return
+    if (!hasActiveBoundary() || historyBoundaryReleaseTimer.current !== null) return
     historyBoundaryReleaseTimer.current = window.setTimeout(() => {
       historyBoundaryReleaseTimer.current = null
       if (dirtySurfaces.current.size) return
-      historyBoundaryActive.current = false
-      if (allowNavigation.current) return
+      if (isAllowingNavigation()) {
+        transitionBoundary({ type: "CLEAR_BOUNDARY_DURING_ALLOWANCE" })
+        return
+      }
       const currentState = window.history.state as Record<string, unknown> | null
-      if (currentState?.[HISTORY_BOUNDARY_KEY] !== historyBoundaryToken) return
-      ignoreNextPopState.current = true
+      if (currentState?.[HISTORY_BOUNDARY_KEY] !== historyBoundaryToken) {
+        transitionBoundary({ type: "RESET" })
+        return
+      }
+      transitionBoundary({ type: "BEGIN_RELEASE_AFTER_CLEAN" })
       window.history.back()
     }, 0)
-  }, [historyBoundaryToken])
+  }, [historyBoundaryToken, transitionBoundary])
 
   const value = useMemo<UnsavedWorkContextValue>(() => ({
     commitSurfaceAndNavigate(id, navigate) {
@@ -170,11 +194,10 @@ export function UnsavedWorkProvider({ children }: { children: React.ReactNode })
         historyBoundaryReleaseTimer.current = null
       }
       committedNavigation.current?.start({
-        hasBoundary: historyBoundaryActive.current,
+        hasBoundary: hasActiveBoundary(),
         navigate,
         collapseBoundary() {
-          historyBoundaryActive.current = false
-          ignoreNextPopState.current = true
+          transitionBoundary({ type: "BEGIN_COMMITTED_NAVIGATION", pendingCallback: navigate })
           window.history.back()
         },
       })
@@ -204,11 +227,12 @@ export function UnsavedWorkProvider({ children }: { children: React.ReactNode })
     confirmSurfaceDiscard,
     ensureHistoryBoundary,
     releaseHistoryBoundary,
+    transitionBoundary,
   ])
 
   useEffect(() => {
     function warnBeforeUnload(event: BeforeUnloadEvent) {
-      if (!dirtySurfaces.current.size || allowNavigation.current) return
+      if (!dirtySurfaces.current.size || isAllowingNavigation()) return
       event.preventDefault()
       event.returnValue = true
     }
@@ -252,8 +276,11 @@ export function UnsavedWorkProvider({ children }: { children: React.ReactNode })
     }
 
     function guardHistoryNavigation() {
-      if (ignoreNextPopState.current) {
-        ignoreNextPopState.current = false
+      if (
+        boundaryState.current.kind === "releasing_after_clean"
+        || boundaryState.current.kind === "committed_navigating"
+      ) {
+        transitionBoundary({ type: "POPSTATE_CONSUMED" })
         // Released after the router's own popstate handler, which restores the
         // entry this step landed on: a navigation sent before that restore is
         // discarded by it, leaving the address where the step left it.
@@ -261,14 +288,12 @@ export function UnsavedWorkProvider({ children }: { children: React.ReactNode })
         return
       }
       if (
-        !historyBoundaryActive.current
+        boundaryState.current.kind !== "armed"
         || !dirtySurfaces.current.size
-        || allowNavigation.current
       ) return
 
       if (window.confirm(dirtyMessage())) {
-        grantOneNavigation()
-        historyBoundaryActive.current = false
+        grantOneNavigation(false)
         window.history.back()
         return
       }
@@ -281,7 +306,7 @@ export function UnsavedWorkProvider({ children }: { children: React.ReactNode })
         "",
         window.location.href,
       )
-      historyBoundaryActive.current = true
+      transitionBoundary({ type: "ARM_BOUNDARY" })
     }
 
     window.addEventListener("beforeunload", warnBeforeUnload)
@@ -298,8 +323,9 @@ export function UnsavedWorkProvider({ children }: { children: React.ReactNode })
         window.clearTimeout(historyBoundaryReleaseTimer.current)
       }
       committedNavigation.current?.clear()
+      transitionBoundary({ type: "RESET" })
     }
-  }, [confirmNavigation, dirtyMessage, grantOneNavigation, historyBoundaryToken])
+  }, [confirmNavigation, dirtyMessage, grantOneNavigation, historyBoundaryToken, transitionBoundary])
 
   return <UnsavedWorkContext.Provider value={value}>{children}</UnsavedWorkContext.Provider>
 }

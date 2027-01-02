@@ -36,6 +36,7 @@ import {
 import type { ActionFeedback } from "@/components/inline-notice"
 import { useUnsavedWorkGuard } from "@/components/unsaved-work-guard"
 import { describeSaveFailure, signInInNewTab } from "@/lib/client/network-failure"
+import { useWorkflowMachine } from "@/lib/client/use-workflow-machine"
 import type {
   AcademyStaffMember,
   ArchiveMemberBlocker,
@@ -43,12 +44,15 @@ import type {
   PlayerMemberRecord,
 } from "@/lib/coach/types"
 import { termFinishedToMove } from "@/lib/sessions/term"
+import { createMemberDirectoryFocusMachine } from "@/lib/state-machines/workflows"
 import {
   academyPlanIsValid,
   academyPlansFor,
   type AcademyPlan,
 } from "@/lib/training/academy-plans"
 import { onboardingFinished } from "@/lib/coach/onboarding"
+
+const memberDirectoryFocusMachine = createMemberDirectoryFocusMachine<MemberDraft, DraftErrors>()
 
 /**
  * Every piece of Member Directory state lives here rather than in the rows that
@@ -103,19 +107,23 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
   const archiveReturnMemberId = searchParams.get("memberTab") === "profile" ? deepLinkedMemberId : null
   const [filtersOpen, setFiltersOpen] = useState(false)
   const [memberPage, setMemberPage] = useState(() => initialMemberPage(Number(searchParams.get("page"))))
-  const [expandedMemberId, setExpandedMemberId] = useState<string | null>(deepLinkedMemberId)
-  const [editingMemberId, setEditingMemberId] = useState<string | null>(null)
-  const [editingRevision, setEditingRevision] = useState<number | null>(null)
+  const [focus, sendFocus] = useWorkflowMachine(
+    memberDirectoryFocusMachine,
+    () => (deepLinkedMemberId ? { kind: "expanded" as const, memberId: deepLinkedMemberId } : { kind: "idle" as const }),
+  )
   const [revealedContacts, setRevealedContacts] = useState<Set<string>>(() => new Set())
-  const [draft, setDraft] = useState<MemberDraft | null>(null)
-  const [errors, setErrors] = useState<DraftErrors>({})
-  const [isSaving, setIsSaving] = useState(false)
-  const [archivePending, setArchivePending] = useState<{
-    memberId: string
-    step: "review" | "archive"
-  } | null>(null)
   const [directoryFeedback, setDirectoryFeedback] = useState<ActionFeedback | null>(null)
   const [memberFeedback, setMemberFeedback] = useState<MemberFeedback | null>(null)
+  const expandedMemberId = focus.kind === "idle" ? null : focus.memberId
+  const editingMemberId = focus.kind === "editing" || focus.kind === "saving" ? focus.memberId : null
+  const draft = focus.kind === "editing" || focus.kind === "saving" ? focus.draft : null
+  const errors = focus.kind === "editing" || focus.kind === "saving" ? focus.errors : {}
+  const isSaving = focus.kind === "saving"
+  const archivePending = focus.kind === "reviewing_archive"
+    ? { memberId: focus.memberId, step: "review" as const }
+    : focus.kind === "archiving"
+      ? { memberId: focus.memberId, step: "archive" as const }
+      : null
   const memberFormRef = useRef<HTMLFormElement>(null)
   const directorySummaryRef = useRef<HTMLHeadingElement>(null)
   const editButtonRefs = useRef(new Map<string, HTMLButtonElement>())
@@ -315,8 +323,12 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
     field: Key,
     value: MemberDraft[Key],
   ) {
-    setDraft((current) => current ? { ...current, [field]: value } : current)
-    setErrors((current) => ({ ...current, [field]: undefined }))
+    if (focus.kind !== "editing") return
+    sendFocus({
+      type: "UPDATE_DRAFT",
+      draft: { ...focus.draft, [field]: value },
+      errors: { ...focus.errors, [field]: undefined },
+    })
   }
 
   function updateDirectoryCriteria(
@@ -339,11 +351,8 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
   function goToPage(nextPage: number) {
     if (expandedMemberId) {
       if (!canDiscardChanges()) return
-      setExpandedMemberId(null)
-      endEditing()
-      setEditingRevision(null)
-      setDraft(null)
-      setErrors({})
+      sendFocus({ type: "COLLAPSE" })
+      setMemberPage(memberPageAfterEditingEnds)
       setRevealedContacts(new Set())
     }
     setMemberPage(initialMemberPage(nextPage))
@@ -355,11 +364,6 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
     focusAfterRender(() => directorySummaryRef.current)
   }
 
-  function endEditing() {
-    setEditingMemberId(null)
-    setMemberPage(memberPageAfterEditingEnds)
-  }
-
   // Asks about any unfinished work on the record: the edit form or a training or fee form.
   function canDiscardChanges() {
     return confirmNavigation()
@@ -368,11 +372,7 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
   function openMember(memberId: string) {
     if (memberId === expandedMemberId) {
       if (!canDiscardChanges()) return
-      setExpandedMemberId(null)
-      endEditing()
-      setEditingRevision(null)
-      setDraft(null)
-      setErrors({})
+      sendFocus({ type: "COLLAPSE" })
       setRevealedContacts(new Set())
       // Stay on the page the record was open on (a deep link or a filter
       // change may have brought the list there), with its card still in view.
@@ -387,11 +387,8 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
     }
 
     if (!canDiscardChanges()) return
-    setExpandedMemberId(memberId)
-    endEditing()
-    setEditingRevision(null)
-    setDraft(null)
-    setErrors({})
+    sendFocus({ type: "EXPAND", memberId })
+    setMemberPage(memberPageAfterEditingEnds)
     setMemberFeedback(null)
     setRevealedContacts(new Set())
     const parameters = new URLSearchParams(window.location.search)
@@ -402,28 +399,31 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
 
   function beginEditing(player: PlayerMemberRecord) {
     if (!canDiscardChanges()) return
-    setEditingMemberId(player.member.id)
-    setEditingRevision(player.training.recordRevision)
-    setDraft(draftFromPlayer(player))
-    setErrors({})
+    sendFocus({
+      type: "START_EDIT",
+      memberId: player.member.id,
+      revision: player.training.recordRevision,
+      draft: draftFromPlayer(player),
+      emptyErrors: {},
+    })
     setMemberFeedback(null)
   }
 
   function cancelEditing() {
     if (!canDiscardChanges()) return
     const memberId = editingMemberId
-    endEditing()
-    setEditingRevision(null)
-    setDraft(null)
-    setErrors({})
+    sendFocus({ type: "CANCEL_EDIT" })
+    setMemberPage(memberPageAfterEditingEnds)
     setMemberFeedback(null)
     if (memberId) restoreEditFocus(memberId)
   }
 
   async function saveMember(player: PlayerMemberRecord) {
-    if (!draft || editingRevision === null || isSaving) return
-    const nextErrors = validateDraft(draft)
-    setErrors(nextErrors)
+    if (focus.kind !== "editing" || focus.memberId !== player.member.id) return
+    const activeDraft = focus.draft
+    const activeRevision = focus.revision
+    const nextErrors = validateDraft(activeDraft)
+    sendFocus({ type: "SET_ERRORS", errors: nextErrors })
     if (Object.keys(nextErrors).length) {
       window.requestAnimationFrame(() => {
         memberFormRef.current
@@ -433,24 +433,24 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
       return
     }
 
-    setIsSaving(true)
+    sendFocus({ type: "START_SAVE" })
     setMemberFeedback(null)
     try {
       const result = await persistMember({
         memberId: player.member.id,
-        expectedRevision: editingRevision,
+        expectedRevision: activeRevision,
         profile: {
-          fullName: draft.fullName,
+          fullName: activeDraft.fullName,
           primaryContact: {
-            name: draft.contactName.trim(),
-            relationship: draft.contactName.trim() ? draft.relationship : "",
-            phone: draft.phone.trim(),
+            name: activeDraft.contactName.trim(),
+            relationship: activeDraft.contactName.trim() ? activeDraft.relationship : "",
+            phone: activeDraft.phone.trim(),
           },
         },
         training: {
-          batch: draft.batch,
-          academyPlan: draft.academyPlan,
-          level: draft.level,
+          batch: activeDraft.batch,
+          academyPlan: activeDraft.academyPlan,
+          level: activeDraft.level,
         },
       })
       if (!result.ok) {
@@ -471,7 +471,7 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
           },
           {},
         )
-        setErrors(serverErrors)
+        sendFocus({ type: "SAVE_FAILED", errors: serverErrors })
         setMemberFeedback({
           memberId: player.member.id,
           message: result.message,
@@ -484,10 +484,8 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
         }
         return
       }
-      endEditing()
-      setEditingRevision(null)
-      setDraft(null)
-      setErrors({})
+      sendFocus({ type: "SAVE_SUCCEEDED" })
+      setMemberPage(memberPageAfterEditingEnds)
       setMemberFeedback({
         memberId: player.member.id,
         message: "Member details saved",
@@ -495,6 +493,7 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
       })
       restoreEditFocus(player.member.id)
     } catch (error) {
+      sendFocus({ type: "SAVE_FAILED" })
       const failure = describeSaveFailure({
         error,
         retained: "Your edits are still on screen",
@@ -508,8 +507,6 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
         retryAction: "save",
         tone: "error",
       })
-    } finally {
-      setIsSaving(false)
     }
   }
 
@@ -518,10 +515,10 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
   }
 
   async function reviewArchive(player: PlayerMemberRecord) {
-    if (archivePending) return
+    if (focus.kind === "saving" || focus.kind === "reviewing_archive" || focus.kind === "archiving") return
     const memberId = player.member.id
     const expectedRevision = player.training.recordRevision
-    setArchivePending({ memberId, step: "review" })
+    sendFocus({ type: "START_ARCHIVE_REVIEW", memberId })
     setMemberFeedback(null)
     try {
       const review = await checkMemberArchiveAction({ memberId, expectedRevision })
@@ -547,33 +544,36 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
         tone: "error",
       })
     } finally {
-      setArchivePending(null)
+      sendFocus({ type: "ARCHIVE_REVIEW_FINISHED" })
     }
   }
 
   async function handleArchive(player: PlayerMemberRecord) {
     const memberId = player.member.id
     const expectedRevision = player.training.recordRevision
-    if (archivePending || memberFeedback?.memberId !== memberId
-      || memberFeedback.archiveReadyRevision !== expectedRevision) return
+    if (
+      focus.kind === "saving"
+      || focus.kind === "reviewing_archive"
+      || focus.kind === "archiving"
+      || memberFeedback?.memberId !== memberId
+      || memberFeedback.archiveReadyRevision !== expectedRevision
+    ) return
     const confirmed = window.confirm(
       `Archive ${player.member.fullName}? Their portal access will be revoked, while attendance and reports remain preserved.`,
     )
     if (!confirmed) return
 
-    setArchivePending({ memberId, step: "archive" })
+    sendFocus({ type: "START_ARCHIVE", memberId })
     setMemberFeedback(null)
     try {
       const result = await archiveMember({ memberId, expectedRevision })
       if (!result.ok) {
+        sendFocus({ type: "ARCHIVE_FAILED" })
         showArchiveBlocker(memberId, result)
         return
       }
-      setExpandedMemberId(null)
-      endEditing()
-      setEditingRevision(null)
-      setDraft(null)
-      setErrors({})
+      sendFocus({ type: "ARCHIVE_SUCCEEDED" })
+      setMemberPage(memberPageAfterEditingEnds)
       setRevealedContacts(new Set())
       setDirectoryFeedback({
         message: `${player.member.fullName} archived and portal access revoked`,
@@ -581,6 +581,7 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
       })
       focusAfterRender(() => directorySummaryRef.current)
     } catch (error) {
+      sendFocus({ type: "ARCHIVE_FAILED" })
       const failure = describeSaveFailure({
         error,
         retained: "The member is still active",
@@ -593,15 +594,13 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
         message: failure.message,
         tone: "error",
       })
-    } finally {
-      setArchivePending(null)
     }
   }
 
   // The staff list is server data, so the archived coach's row leaves when the
   // page refreshes; this closes it and says what happened in the meantime.
   function noteStaffArchived(staffMember: AcademyStaffMember) {
-    setExpandedMemberId(null)
+    sendFocus({ type: "COLLAPSE" })
     setDirectoryFeedback({
       message: `${staffMember.fullName} archived and their sign-in switched off`,
       tone: "success",
@@ -620,23 +619,29 @@ export function useMemberDirectory(staff: AcademyStaffMember[] = []) {
   }
 
   function selectLevel(nextLevel: MemberDraft["level"]) {
-    if (!draft) return
-    setDraft({
-      ...draft,
-      level: nextLevel,
-      academyPlan: planForClassification(nextLevel, draft.batch, draft.academyPlan),
+    if (focus.kind !== "editing") return
+    sendFocus({
+      type: "UPDATE_DRAFT",
+      draft: {
+        ...focus.draft,
+        level: nextLevel,
+        academyPlan: planForClassification(nextLevel, focus.draft.batch, focus.draft.academyPlan),
+      },
+      errors: { ...focus.errors, level: undefined, academyPlan: undefined },
     })
-    setErrors((current) => ({ ...current, level: undefined, academyPlan: undefined }))
   }
 
   function selectBatch(nextBatch: MemberDraft["batch"]) {
-    if (!draft) return
-    setDraft({
-      ...draft,
-      batch: nextBatch,
-      academyPlan: planForClassification(draft.level, nextBatch, draft.academyPlan),
+    if (focus.kind !== "editing") return
+    sendFocus({
+      type: "UPDATE_DRAFT",
+      draft: {
+        ...focus.draft,
+        batch: nextBatch,
+        academyPlan: planForClassification(focus.draft.level, nextBatch, focus.draft.academyPlan),
+      },
+      errors: { ...focus.errors, batch: undefined, academyPlan: undefined },
     })
-    setErrors((current) => ({ ...current, batch: undefined, academyPlan: undefined }))
   }
 
   function revealContact(memberId: string) {

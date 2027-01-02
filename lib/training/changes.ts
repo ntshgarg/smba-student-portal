@@ -34,6 +34,7 @@ import {
   isFinanceActive,
   pauseUnstartedFeeAgreementInTransaction,
 } from "@/lib/finance/service"
+import { trainingChangeMachine } from "@/lib/state-machines/domain"
 import { addCalendarDays } from "@/lib/finance/domain"
 import { loadChargeView } from "@/lib/finance/repository"
 import { loadThisMonthFeeBases } from "@/lib/training/this-month-fee"
@@ -692,17 +693,19 @@ export function applyDueTrainingChanges({
           ? tx.select().from(sessionSeries).where(eq(sessionSeries.id, current.seriesId)).get()
           : undefined
         if (target?.status === "ended") {
+          const cancelledStatus = trainingChangeMachine.assertTransition(current.status, "cancel")
           tx.update(trainingChanges).set({
             failureReason: `Booked move to ${scheduleLabel(tx, target)} cancelled: that schedule was ended.`,
             resolvedAt: now,
-            status: "cancelled",
+            status: cancelledStatus,
             updatedAt: now,
           }).where(eq(trainingChanges.id, change.id)).run()
           cancelled = true
           return
         }
         applyChange(tx, current, { createId, now })
-        tx.update(trainingChanges).set({ resolvedAt: now, status: "applied", updatedAt: now })
+        const appliedStatus = trainingChangeMachine.assertTransition(current.status, "apply")
+        tx.update(trainingChanges).set({ resolvedAt: now, status: appliedStatus, updatedAt: now })
           .where(eq(trainingChanges.id, change.id)).run()
       }, { behavior: "immediate" })
       if (!cancelled) applied += 1
@@ -731,10 +734,11 @@ export function applyDueTrainingChanges({
       const reason = refused
         ? error.message
         : "Something went wrong each time it was tried. Make the change again from this record."
+      const failedStatus = trainingChangeMachine.assertTransition("scheduled", "exhaust_retries")
       database.update(trainingChanges).set({
         failureReason: reason,
         resolvedAt: now,
-        status: "failed",
+        status: failedStatus,
         updatedAt: now,
       }).where(and(
         eq(trainingChanges.id, change.id),

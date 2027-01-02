@@ -22,7 +22,9 @@ import type {
 } from "@/lib/assessments/contracts"
 import { formatAssessmentDate, sectionTone } from "@/lib/assessments/display"
 import { describeSaveFailure, withSaveDeadline } from "@/lib/client/network-failure"
+import { useWorkflowMachine } from "@/lib/client/use-workflow-machine"
 import type { PreviousAssessment } from "@/lib/assessments/queries"
+import { createAssessmentFormMachine } from "@/lib/state-machines/workflows"
 import {
   ASSESSMENT_RATING_LABELS,
   ASSESSMENT_SECTIONS,
@@ -56,6 +58,8 @@ const SNAP_MILLISECONDS = 180
 const saveDeadlineMs = 20_000
 
 type Notice = ActionFeedback & { action?: InlineNoticeAction }
+
+const assessmentFormMachine = createAssessmentFormMachine<Notice>()
 
 function fillFor(position: number) {
   // The thumb's centre travels from half a thumb in to half a thumb short of the
@@ -228,23 +232,64 @@ export function AssessmentForm({
   }
   const [values, setValues] = useState<FormValues>(initial)
   const [saved, setSaved] = useState(() => serialise(initial))
-  const [assessmentId, setAssessmentId] = useState(assessment?.id ?? null)
   /**
    * The id a brand-new assessment will have, chosen here so that a save repeated
    * after a dropped connection finds what the first attempt created.
    */
   const [newAssessmentId] = useState(() => globalThis.crypto.randomUUID())
   /**
-   * The published count this form opened with, kept rather than read from the
-   * prop, which a refresh after saving a draft would move on. Moved on only by
-   * a refusal that has told the coach why.
+   * The published count this form opened with is held inside the workflow
+   * state rather than read from the prop, which a refresh after saving a draft
+   * would move on. Moved on only by a refusal that has told the coach why.
    */
-  const [expectedPublishedCount, setExpectedPublishedCount] = useState(publishedCount)
-  const [published, setPublished] = useState(assessment?.status === "published")
-  const [pending, setPending] = useState<"discard" | "draft" | "publish" | null>(null)
-  const [notice, setNotice] = useState<Notice | null>(null)
-  const [confirmingDiscard, setConfirmingDiscard] = useState(false)
-  const [discarded, setDiscarded] = useState(false)
+  const [workflow, send] = useWorkflowMachine(assessmentFormMachine, () => {
+    if (assessment?.status === "published") {
+      return {
+        kind: "editing_published" as const,
+        assessmentId: assessment.id,
+        expectedPublishedCount: publishedCount,
+        notice: null,
+      }
+    }
+    if (assessment?.id) {
+      return {
+        kind: "editing_draft" as const,
+        assessmentId: assessment.id,
+        expectedPublishedCount: publishedCount,
+        confirmingDiscard: false,
+        notice: null,
+      }
+    }
+    return {
+      kind: "editing_new" as const,
+      expectedPublishedCount: publishedCount,
+      notice: null,
+    }
+  })
+
+  const assessmentId = workflow.kind === "editing_draft"
+    || workflow.kind === "editing_published"
+    || workflow.kind === "discarding"
+    ? workflow.assessmentId
+    : workflow.kind === "saving_draft" || workflow.kind === "publishing"
+      ? workflow.assessmentId
+      : null
+  const published = workflow.kind === "editing_published"
+    || (workflow.kind === "publishing" && workflow.wasPublished)
+  const expectedPublishedCount = workflow.kind === "discarded"
+    ? publishedCount
+    : workflow.expectedPublishedCount
+  const notice = workflow.kind === "editing_new"
+    || workflow.kind === "editing_draft"
+    || workflow.kind === "editing_published"
+    || workflow.kind === "discarded"
+    ? workflow.notice
+    : null
+  const confirmingDiscard = workflow.kind === "editing_draft" && workflow.confirmingDiscard
+  const discarded = workflow.kind === "discarded"
+  const busy = workflow.kind === "saving_draft"
+    || workflow.kind === "publishing"
+    || workflow.kind === "discarding"
 
   const isDirty = !discarded && serialise(values) !== saved
   const { navigateAfterCommit } = useUnsavedWorkGuard({
@@ -255,13 +300,12 @@ export function AssessmentForm({
 
   const rated = countRated(values.ratings)
   const overall = overallRating(values.ratings)
-  const busy = pending !== null
   const firstName = player.name.split(" ")[0]
   const ratingsKept = "Your ratings and notes are still on screen"
 
   function change(patch: Partial<FormValues>) {
     setValues((current) => ({ ...current, ...patch }))
-    setNotice(null)
+    send({ type: "CLEAR_NOTICE" })
   }
 
   function setRating(key: string, rating: number | null) {
@@ -271,7 +315,7 @@ export function AssessmentForm({
       else ratings[key] = rating
       return { ...current, ratings }
     })
-    setNotice(null)
+    send({ type: "CLEAR_NOTICE" })
   }
 
   function payload(): SaveAssessmentInput {
@@ -290,9 +334,9 @@ export function AssessmentForm({
   }
 
   async function submit(kind: "draft" | "publish") {
-    if (busy) return
-    setPending(kind)
-    setNotice(null)
+    if (busy || discarded) return
+    if (kind === "draft" && published) return
+    send({ type: kind === "publish" ? "START_PUBLISH" : "START_SAVE_DRAFT" })
     // What was sent is what is now saved, even if the coach keeps typing while
     // the request is out: comparing against the later values would mark edits
     // made mid-save as already saved.
@@ -307,25 +351,46 @@ export function AssessmentForm({
       if (!result.ok) {
         // Published elsewhere: stop showing a draft. A new count is taken on
         // once the coach has been told, so publishing again goes through.
-        if (result.currentStatus === "published") setPublished(true)
-        if (result.currentPublishedCount !== undefined) {
-          setExpectedPublishedCount(result.currentPublishedCount)
-        }
-        setNotice(result.code === "CONFLICT"
+        const errorNotice: Notice = result.code === "CONFLICT"
           ? { action: historyAction, message: result.message, tone: "error" }
-          : { message: result.message, tone: "error" })
+          : { message: result.message, tone: "error" }
+        if (kind === "publish") {
+          send({
+            type: "PUBLISH_FAILED",
+            currentPublishedCount: result.currentPublishedCount,
+            notice: errorNotice,
+            publishedElsewhere: result.currentStatus === "published",
+          })
+        } else {
+          send({
+            type: "SAVE_DRAFT_FAILED",
+            notice: errorNotice,
+            publishedElsewhere: result.currentStatus === "published",
+          })
+        }
         return
       }
       if ("discarded" in result) return
-      setAssessmentId(result.assessment.id)
-      setPublished(result.assessment.status === "published")
       setSaved(submitted)
-      setNotice({
-        message: kind === "publish"
-          ? `Published. ${firstName} can now see this assessment.`
-          : "Draft saved. Nothing reaches the player until you publish.",
-        tone: "success",
-      })
+      if (kind === "publish" || result.assessment.status === "published") {
+        send({
+          type: "PUBLISH_SUCCEEDED",
+          assessmentId: result.assessment.id,
+          notice: {
+            message: `Published. ${firstName} can now see this assessment.`,
+            tone: "success",
+          },
+        })
+      } else {
+        send({
+          type: "SAVE_DRAFT_SUCCEEDED",
+          assessmentId: result.assessment.id,
+          notice: {
+            message: "Draft saved. Nothing reaches the player until you publish.",
+            tone: "success",
+          },
+        })
+      }
     } catch (error) {
       // Saving again carries the same id, so it cannot make a second copy.
       const failure = describeSaveFailure({
@@ -333,35 +398,41 @@ export function AssessmentForm({
         retained: ratingsKept,
         subject: "The assessment",
       })
-      setNotice({ action: failure.signIn, message: failure.message, tone: "error" })
-    } finally {
-      setPending(null)
+      const errorNotice: Notice = { action: failure.signIn, message: failure.message, tone: "error" }
+      if (kind === "publish") {
+        send({ type: "PUBLISH_FAILED", notice: errorNotice })
+      } else {
+        send({ type: "SAVE_DRAFT_FAILED", notice: errorNotice })
+      }
     }
   }
 
   async function discard() {
-    if (!assessmentId || busy) return
-    setPending("discard")
+    if (workflow.kind !== "editing_draft") return
+    const targetAssessmentId = workflow.assessmentId
+    send({ type: "START_DISCARD" })
     try {
       const result = await withSaveDeadline(
-        discardAssessmentDraftAction({ assessmentId, playerId: player.playerId }),
+        discardAssessmentDraftAction({ assessmentId: targetAssessmentId, playerId: player.playerId }),
         saveDeadlineMs,
       )
       if (!result.ok) {
         if (result.code === "NOT_FOUND") {
           // Already gone, discarded somewhere else: what the coach asked for.
-          setDiscarded(true)
+          send({ type: "DISCARD_SUCCEEDED" })
           navigateAfterCommit(() => window.location.replace("/coach/assessments"))
           return
         }
         // Published somewhere else, so it stays on the record. The screen
         // stops calling it a draft, and the coach is pointed at the list.
-        if (result.currentStatus === "published") setPublished(true)
-        setNotice({ action: historyAction, message: result.message, tone: "error" })
-        setConfirmingDiscard(false)
+        send({
+          type: "DISCARD_FAILED",
+          notice: { action: historyAction, message: result.message, tone: "error" },
+          publishedElsewhere: result.currentStatus === "published",
+        })
         return
       }
-      setDiscarded(true)
+      send({ type: "DISCARD_SUCCEEDED" })
       navigateAfterCommit(() => window.location.replace("/coach/assessments"))
     } catch (error) {
       // Sending it again is harmless: a draft already gone is refused by name.
@@ -370,15 +441,16 @@ export function AssessmentForm({
         retained: ratingsKept,
         subject: "Discarding the draft",
       })
-      setNotice({ action: failure.signIn, message: failure.message, tone: "error" })
-    } finally {
-      setPending(null)
+      send({
+        type: "DISCARD_FAILED",
+        notice: { action: failure.signIn, message: failure.message, tone: "error" },
+      })
     }
   }
 
   const publishLabel = published ? "Update assessment" : "Publish to player"
-  const publishing = pending === "publish"
-  const canPublish = rated > 0 && !busy && (!published || isDirty)
+  const publishing = workflow.kind === "publishing"
+  const canPublish = rated > 0 && !busy && !discarded && (!published || isDirty)
 
   const actions = (
     <>
@@ -386,11 +458,11 @@ export function AssessmentForm({
         ? (
           <button
             className={styles.button}
-            disabled={busy}
+            disabled={busy || discarded}
             onClick={() => void submit("draft")}
             type="button"
           >
-            {pending === "draft" ? "Saving…" : "Save draft"}
+            {workflow.kind === "saving_draft" ? "Saving…" : "Save draft"}
           </button>
         )
         : null}
@@ -554,19 +626,19 @@ export function AssessmentForm({
                   : "Saved as a draft until you publish. Nothing reaches the player before then."}
               </p>
               {assessmentId && !published
-                ? confirmingDiscard
+                ? confirmingDiscard || workflow.kind === "discarding"
                   ? (
                     <>
-                      <button className={styles.button} disabled={busy} onClick={() => setConfirmingDiscard(false)} type="button">
+                      <button className={styles.button} disabled={busy} onClick={() => send({ type: "CANCEL_DISCARD_CONFIRM" })} type="button">
                         Keep draft
                       </button>
                       <button className={styles.button} disabled={busy} onClick={() => void discard()} type="button">
-                        {pending === "discard" ? "Discarding…" : "Yes, discard"}
+                        {workflow.kind === "discarding" ? "Discarding…" : "Yes, discard"}
                       </button>
                     </>
                   )
                   : (
-                    <button className={styles.button} disabled={busy} onClick={() => setConfirmingDiscard(true)} type="button">
+                    <button className={styles.button} disabled={busy} onClick={() => send({ type: "REQUEST_DISCARD_CONFIRM" })} type="button">
                       Discard draft
                     </button>
                   )

@@ -94,6 +94,9 @@ const { controls } = vi.hoisted(() => {
       if (controls.steer === "idle") return value
       if (value === false) return true
       if (value === "") return controls.reason
+      if (isRecord(value) && value.kind === "composing") {
+        return { kind: "reviewing", publication: controls.publication, feedback: null }
+      }
       if (isRecord(value) && "payload" in value) return controls.publication
       if (isRecord(value) && "content" in value) return controls.values
       if (Array.isArray(value)) return controls.liveVersions
@@ -114,10 +117,19 @@ vi.mock("react", async () => {
       controls.refs.push(ref)
       return ref
     },
-    useState: (initial: unknown) => [
-      controls.state(initial),
-      (next: unknown) => controls.stateUpdates.push(next),
-    ],
+    useState: (initial: unknown) => {
+      const current = controls.state(initial)
+      return [
+        current,
+        (next: unknown) => {
+          if (typeof next === "function" && isRecord(current) && "kind" in current) {
+            controls.stateUpdates.push((next as (state: unknown) => unknown)(current))
+            return
+          }
+          controls.stateUpdates.push(next)
+        },
+      ]
+    },
   }
 })
 
@@ -243,10 +255,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** The notice a run of state updates put on screen, whichever surface owns it. */
-function noticeIn(updates: unknown[]) {
-  return updates.find((update): update is Notice => (
-    isRecord(update) && typeof update.message === "string" && typeof update.tone === "string"
-  ))
+function noticeIn(updates: unknown[]): Notice | undefined {
+  for (const update of updates) {
+    if (isRecord(update) && typeof update.message === "string" && typeof update.tone === "string") {
+      return update as Notice
+    }
+    if (
+      isRecord(update)
+      && isRecord(update.feedback)
+      && typeof update.feedback.message === "string"
+      && typeof update.feedback.tone === "string"
+    ) {
+      return update.feedback as Notice
+    }
+  }
+  return undefined
 }
 
 /**
@@ -358,10 +381,10 @@ describe("announcement dialogs during a stalled action", () => {
     // is not joined by a second one from the same dialog.
     expect(button(tree, "Publishing…").props.disabled).toBe(true)
 
-    expect(pressEscape(dialog)).toEqual([false])
-    expect(pressBackdrop(dialog)).toEqual([false])
-    expect(press(close)).toEqual([false])
-    expect(press(button(tree, "Back to edit"))).toEqual([false])
+    expect(pressEscape(dialog)).toEqual([{ kind: "composing", feedback: null }])
+    expect(pressBackdrop(dialog)).toEqual([{ kind: "composing", feedback: null }])
+    expect(press(close)).toEqual([{ kind: "composing", feedback: null }])
+    expect(press(button(tree, "Back to edit"))).toEqual([{ kind: "composing", feedback: null }])
 
     expect(close.props.disabled ?? false).toBe(false)
     expect(button(tree, "Back to edit").props.disabled ?? false).toBe(false)
@@ -524,7 +547,7 @@ describe("the publication key a retry reuses", () => {
     // back is a permanently audited withdrawal.
     const second = press(reviewButton(composer()))
     expect(publicationIn(second)).toBeUndefined()
-    expect(second).toEqual([true])
+    expect(second).toEqual([{ kind: "reviewing", publication: controls.publication, feedback: null }])
   })
 
   it("is reminted once the announcement itself changes", () => {

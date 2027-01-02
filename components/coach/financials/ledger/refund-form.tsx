@@ -11,12 +11,14 @@ import {
 import { InlineNotice } from "@/components/inline-notice"
 import { useUnsavedWorkGuard } from "@/components/unsaved-work-guard"
 import { describeSaveFailure } from "@/lib/client/network-failure"
+import { useWorkflowMachine } from "@/lib/client/use-workflow-machine"
 import { formatInr, getAcademyDateKey, parseRupeesToPaise } from "@/lib/format"
 import type {
   CoachReceiptView,
   PaymentMethod,
   RefundAllocationPreviewItem,
 } from "@/lib/finance/types"
+import { createTwoPhaseCommitMachine } from "@/lib/state-machines/workflows"
 
 import {
   createAllocationDraft,
@@ -30,6 +32,17 @@ import {
 } from "../financials-client-utils"
 import styles from "../financials.module.css"
 import type { SaveFeedback } from "./save-feedback"
+
+type RefundReview = {
+  allocations: RefundAllocationPreviewItem[]
+  amountPaise: number
+}
+
+const refundCommitMachine = createTwoPhaseCommitMachine<RefundReview, SaveFeedback>({
+  id: "ui.refund_commit",
+  name: "Refund Preview & Record",
+  description: "Two-phase preview-then-record workflow for player refunds.",
+})
 
 /*
  * The withdrawal dates the server accepts (withdrawalDateWindow in
@@ -58,14 +71,29 @@ export function RefundForm({ receipt }: { receipt: CoachReceiptView }) {
   const [externalReference, setExternalReference] = useState("")
   const [internalNote, setInternalNote] = useState("")
   const [allocationValues, setAllocationValues] = useState<Record<string, string>>({})
-  const [reviewedAllocations, setReviewedAllocations] = useState<RefundAllocationPreviewItem[]>([])
-  const [reviewedAmountPaise, setReviewedAmountPaise] = useState<number | null>(null)
   const [dirty, setDirty] = useState(false)
-  const [pending, setPending] = useState<"preview" | "record" | null>(null)
-  const [feedback, setFeedback] = useState<SaveFeedback | null>(null)
+  const [workflow, send] = useWorkflowMachine(refundCommitMachine, {
+    kind: "editing",
+    feedback: null,
+  })
   const amountRef = useRef<HTMLInputElement>(null)
   const requestKey = useIdempotencyKey()
   const allocationFeedbackId = `refund-allocation-feedback-${receipt.id}`
+
+  const reviewedAmountPaise = workflow.kind === "reviewed" || workflow.kind === "committing"
+    ? workflow.review.amountPaise
+    : null
+  const reviewedAllocations = workflow.kind === "reviewed" || workflow.kind === "committing"
+    ? workflow.review.allocations
+    : []
+  const pending = workflow.kind === "previewing"
+    ? "preview"
+    : workflow.kind === "committing"
+      ? "record"
+      : null
+  const feedback = workflow.kind === "editing" || workflow.kind === "reviewed"
+    ? workflow.feedback
+    : null
 
   const allocationValidation = reviewedAmountPaise === null
     ? null
@@ -89,30 +117,34 @@ export function RefundForm({ receipt }: { receipt: CoachReceiptView }) {
 
   function resetMutation() {
     requestKey.reset()
-    setFeedback(null)
+    send({ type: "SET_FEEDBACK", feedback: null })
+    setDirty(true)
+  }
+
+  function invalidateReview() {
+    setAllocationValues({})
+    send({ type: "EDIT" })
+    requestKey.reset()
     setDirty(true)
   }
 
   function editAmount(next: string) {
     setAmount(next)
-    setReviewedAmountPaise(null)
-    setReviewedAllocations([])
-    setAllocationValues({})
-    resetMutation()
+    invalidateReview()
   }
 
   async function review() {
     if (pending) return
     const amountPaise = parseRupeesToPaise(amount)
     if (amountPaise === null) {
-      setFeedback({ message: "Enter a valid refund amount", tone: "error" })
+      send({ type: "SET_FEEDBACK", feedback: { message: "Enter a valid refund amount", tone: "error" } })
       amountRef.current?.focus()
       return
     }
     if (reviewedAmountPaise === null && !refundedOnChosen.current) {
       setRefundedOn(getAcademyDateKey())
     }
-    setPending("preview")
+    send({ type: "START_PREVIEW" })
     try {
       const result = await previewRefundAllocationsAction({
         amountPaise,
@@ -121,7 +153,7 @@ export function RefundForm({ receipt }: { receipt: CoachReceiptView }) {
         withdrawalEffectiveOn,
       })
       if (!result.ok) {
-        setFeedback({ message: result.message, tone: "error" })
+        send({ type: "PREVIEW_FAILED", feedback: { message: result.message, tone: "error" } })
         if (result.field === "amountPaise") amountRef.current?.focus()
         // Load the receipt as it is now, so the next review is checked against it.
         if (result.code === "BALANCE_CHANGED") router.refresh()
@@ -131,13 +163,17 @@ export function RefundForm({ receipt }: { receipt: CoachReceiptView }) {
         allocation.paymentAllocationId,
         allocation.amountPaise,
       ]))
-      setReviewedAllocations(result.data.allocations)
       setAllocationValues(createAllocationDraft(result.data.allocations.map((allocation) => ({
         id: allocation.paymentAllocationId,
         amountPaise: suggested.get(allocation.paymentAllocationId) ?? 0,
       }))))
-      setReviewedAmountPaise(result.data.amountPaise)
-      setFeedback(null)
+      send({
+        type: "PREVIEW_SUCCEEDED",
+        review: {
+          allocations: result.data.allocations,
+          amountPaise: result.data.amountPaise,
+        },
+      })
       setDirty(true)
     } catch (error) {
       const failure = describeSaveFailure({
@@ -145,38 +181,43 @@ export function RefundForm({ receipt }: { receipt: CoachReceiptView }) {
         retained: "Your refund details are still on screen",
         subject: "The refund review",
       })
-      setFeedback({
-        action: failure.signIn,
-        message: failure.message,
-        offerRetry: failure.offerRetry,
-        tone: "error",
+      send({
+        type: "PREVIEW_FAILED",
+        feedback: {
+          action: failure.signIn,
+          message: failure.message,
+          offerRetry: failure.offerRetry,
+          tone: "error",
+        },
       })
-    } finally {
-      setPending(null)
     }
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (pending || reviewedAmountPaise === null || !allocationValidation?.ok) return
+    if (workflow.kind !== "reviewed" || !allocationValidation?.ok) return
     if (refundedOn < withdrawalEffectiveOn) {
-      setFeedback({ message: "The refund date cannot be before the date the member withdrew.", tone: "error" })
+      send({
+        type: "SET_FEEDBACK",
+        feedback: { message: "The refund date cannot be before the date the member withdrew.", tone: "error" },
+      })
       return
     }
+    const { allocations: activeAllocations, amountPaise } = workflow.review
     if (!window.confirm(
-      `Record a ${formatInr(reviewedAmountPaise)} refund for ${receipt.receiptReference} and end the fee plan on ${formatDueDate(withdrawalEffectiveOn)}?`,
+      `Record a ${formatInr(amountPaise)} refund for ${receipt.receiptReference} and end the fee plan on ${formatDueDate(withdrawalEffectiveOn)}?`,
     )) return
 
-    const reviewedAllocation = reviewedAllocations[0]
+    const reviewedAllocation = activeAllocations[0]
     if (!reviewedAllocation) return
-    setPending("record")
+    send({ type: "START_COMMIT" })
     try {
       const result = await recordRefundAction({
         allocations: allocationValidation.allocations.map((allocation) => ({
           amountPaise: allocation.amountPaise,
           paymentAllocationId: allocation.id,
         })),
-        amountPaise: reviewedAmountPaise,
+        amountPaise,
         expectedAgreementRevision: reviewedAllocation.expectedAgreementRevision,
         expectedChargeRevision: reviewedAllocation.expectedChargeRevision,
         expectedPaymentRevision: receipt.recordRevision,
@@ -188,7 +229,7 @@ export function RefundForm({ receipt }: { receipt: CoachReceiptView }) {
         refundedOn,
         withdrawalEffectiveOn,
       })
-      setFeedback(resultFeedback(result))
+      const nextFeedback = resultFeedback(result)
       if (result.ok) {
         requestKey.reset()
         setDirty(false)
@@ -196,15 +237,16 @@ export function RefundForm({ receipt }: { receipt: CoachReceiptView }) {
         setExternalReference("")
         setInternalNote("")
         setAllocationValues({})
-        setReviewedAllocations([])
-        setReviewedAmountPaise(null)
+        send({ type: "COMMIT_SUCCEEDED", feedback: nextFeedback })
         router.refresh()
       } else if (result.code === "BALANCE_CHANGED") {
         // The review was made against the old receipt or fee: load them as
         // they are now and ask for a fresh review.
-        setReviewedAllocations([])
-        setReviewedAmountPaise(null)
+        setAllocationValues({})
+        send({ type: "COMMIT_FAILED", feedback: nextFeedback, keepReview: false })
         router.refresh()
+      } else {
+        send({ type: "COMMIT_FAILED", feedback: nextFeedback })
       }
     } catch (error) {
       const failure = describeSaveFailure({
@@ -212,14 +254,15 @@ export function RefundForm({ receipt }: { receipt: CoachReceiptView }) {
         retained: "Your refund details are still on screen",
         subject: "The refund",
       })
-      setFeedback({
-        action: failure.signIn,
-        message: failure.message,
-        offerRetry: failure.offerRetry,
-        tone: "error",
+      send({
+        type: "COMMIT_FAILED",
+        feedback: {
+          action: failure.signIn,
+          message: failure.message,
+          offerRetry: failure.offerRetry,
+          tone: "error",
+        },
       })
-    } finally {
-      setPending(null)
     }
   }
 
@@ -258,10 +301,7 @@ export function RefundForm({ receipt }: { receipt: CoachReceiptView }) {
               disabled={Boolean(pending)}
               onChange={(event) => {
                 setWithdrawalEffectiveOn(event.target.value)
-                setReviewedAmountPaise(null)
-                setReviewedAllocations([])
-                setAllocationValues({})
-                resetMutation()
+                invalidateReview()
               }}
             />
           </label>

@@ -1,4 +1,5 @@
 import type { TrainingBatch, TrainingProgramme } from "@/lib/sessions/types"
+import { deriveOnboardingPlaceStanding } from "@/lib/state-machines/domain"
 import {
   academyPlanIsValid,
   type AcademyPlan,
@@ -289,13 +290,13 @@ function onboardingPlace(
       right.effectiveFrom.localeCompare(left.effectiveFrom)
     ))[0]
   if (!place) return null
-  const standing: OnboardingPlaceStanding = assignmentRange(place) === null
-    ? "unusable"
-    : place.effectiveTo !== null || place.seriesStatus === "ended"
-      ? "ended"
-      : place.seriesEndsOn !== null && place.seriesEndsOn < referenceDate
-        ? "finished"
-        : "running"
+  const standing: OnboardingPlaceStanding = deriveOnboardingPlaceStanding({
+    effectiveTo: place.effectiveTo,
+    hasEffectiveRange: assignmentRange(place) !== null,
+    referenceDate,
+    seriesEndsOn: place.seriesEndsOn,
+    seriesStatus: place.seriesStatus,
+  })
   return {
     batch: place.batch,
     effectiveFrom: place.effectiveFrom,

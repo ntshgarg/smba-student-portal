@@ -21,6 +21,7 @@ import type { SmbaDatabase } from "@/lib/db/client"
 import { initializeDatabase } from "@/lib/db/client"
 import { accounts, playerAssessments, playerEnrollments } from "@/lib/db/schema"
 import { getAcademyDateKey } from "@/lib/format"
+import { assessmentLifecycleMachine } from "@/lib/state-machines/domain"
 
 const DATE_KEY_PATTERN = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/u
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu
@@ -207,7 +208,8 @@ function save(
 
     if (targetId) {
       const existing = loadExisting(tx, targetId, input.playerId)
-      if (existing.status === "published" && !publishing) {
+      const lifecycleEvent = publishing ? "publish" : "save_draft"
+      if (!assessmentLifecycleMachine.canTransition(existing.status, lifecycleEvent)) {
         // A published assessment is changed by publishing the change, so the
         // player never sees a half-edited version and a "save" cannot quietly
         // pull a published page back to draft.
@@ -218,6 +220,10 @@ function save(
           { currentStatus: existing.status },
         )
       }
+      const nextStatus = assessmentLifecycleMachine.assertTransition(
+        existing.status,
+        lifecycleEvent,
+      ) as AssessmentStatus
       if (
         publishing && existing.status === "published" && !input.assessmentId
         && (["assessedOn", "comments", "improvements", "ratings", "strengths"] as const)
@@ -234,7 +240,7 @@ function save(
           // Kept with `publishedAt`: both describe the first publish.
           publishedByAccountId: existing.publishedByAccountId ?? coachId,
           revision: existing.revision + 1,
-          status: "published" as const,
+          status: nextStatus,
         }
         : content)
         .where(eq(playerAssessments.id, existing.id))
@@ -308,7 +314,7 @@ export function discardAssessmentDraft(
       const remaining = tx.select({ status: playerAssessments.status }).from(playerAssessments)
         .where(eq(playerAssessments.id, input.assessmentId))
         .get()
-      if (remaining) {
+      if (remaining && !assessmentLifecycleMachine.canTransition(remaining.status, "discard")) {
         throw new AssessmentServiceError(
           "CONFLICT",
           "This assessment has already been published, perhaps in another window, so it cannot be discarded.",

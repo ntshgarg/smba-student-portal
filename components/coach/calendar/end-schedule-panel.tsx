@@ -8,11 +8,21 @@ import styles from "@/components/coach/sessions/sessions.module.css"
 import formStyles from "@/components/coach/members/directory/member-training-actions.module.css"
 import { InlineNotice } from "@/components/inline-notice"
 import { isSessionExpiry, signInInNewTab } from "@/lib/client/network-failure"
+import { useWorkflowMachine } from "@/lib/client/use-workflow-machine"
 import { formatDateKey } from "@/lib/format"
 import type {
   EndSchedulePreview,
   EndScheduleRosterPlayer,
 } from "@/lib/sessions/service"
+import { createAsyncLoadMachine } from "@/lib/state-machines/workflows"
+
+type PreviewFailure = { expired: boolean; message: string }
+
+const endSchedulePreviewMachine = createAsyncLoadMachine<EndSchedulePreview, PreviewFailure>({
+  id: "ui.end_schedule_preview",
+  name: "End Schedule Preview Load",
+  description: "Mutually exclusive loading/ready/failed state for reading affected players before ending a schedule.",
+})
 
 export function monthName(dateKey: string) {
   return formatDateKey(`${dateKey.slice(0, 7)}-01`, {
@@ -94,36 +104,44 @@ export function EndSchedulePanel({
   today: string
 }) {
   const { previewEndSessionSeries } = useSessionPortal()
-  const [preview, setPreview] = useState<EndSchedulePreview | null>(null)
-  const [failure, setFailure] = useState<{ expired: boolean; message: string } | null>(null)
+  const [previewLoad, sendPreview] = useWorkflowMachine(endSchedulePreviewMachine, {
+    kind: "loading",
+  })
   const [stopFees, setStopFees] = useState(true)
   const thisMonth = monthName(today)
 
   useEffect(() => {
     let live = true
+    sendPreview({ type: "START" })
     previewEndSessionSeries(seriesId).then((result) => {
       if (!live) return
-      if (result.ok) setPreview(result.data)
-      else setFailure({ expired: false, message: result.message })
+      if (result.ok) sendPreview({ type: "RESOLVE", data: result.data })
+      else sendPreview({ type: "FAIL", error: { expired: false, message: result.message } })
     }).catch((error: unknown) => {
       if (!live) return
       // Looking changes nothing, so an expired sign-in is the only cause with a
       // fix off this screen; a new tab renews it without closing the panel.
-      setFailure(isSessionExpiry(error)
-        ? {
-          expired: true,
-          message: "Could not check who is on this schedule because your sign-in has expired."
-            + " Sign in again in a new tab, then close this panel and open it again.",
-        }
-        : {
-          expired: false,
-          message: "Could not check who is on this schedule. Check your connection and try again.",
-        })
+      sendPreview({
+        type: "FAIL",
+        error: isSessionExpiry(error)
+          ? {
+            expired: true,
+            message: "Could not check who is on this schedule because your sign-in has expired."
+              + " Sign in again in a new tab, then close this panel and open it again.",
+          }
+          : {
+            expired: false,
+            message: "Could not check who is on this schedule. Check your connection and try again.",
+          },
+      })
     })
     return () => {
       live = false
     }
-  }, [previewEndSessionSeries, seriesId])
+  }, [previewEndSessionSeries, sendPreview, seriesId])
+
+  const preview = previewLoad.kind === "ready" ? previewLoad.data : null
+  const failure = previewLoad.kind === "failed" ? previewLoad.error : null
 
   const roster = preview?.players ?? []
   const { keptActive, keptBooking, withFeePlans } = endScheduleGroups(roster)
